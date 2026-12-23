@@ -1,0 +1,19 @@
+/// BDrive - self-hosted cloud storage, built in Blood.
+Package {
+    name: "bdrive"
+    version: "0.1.0"
+    src: "src"
+    entry: "bdrive.main"
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "zip", source: .Blood, caps: [] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

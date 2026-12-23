@@ -1,0 +1,15 @@
+.git
+.gitignore
+.gitattributes
+.blood
+.blood-stdstore
+build
+dist
+data
+assets
+docs
+tests
+*.exe
+*.pdb
+*.log
+.env

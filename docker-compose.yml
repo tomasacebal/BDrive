@@ -1,0 +1,41 @@
+# Self-hosted BDrive behind Caddy (automatic HTTPS). Set BDRIVE_DOMAIN to your public hostname.
+services:
+  bdrive:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      BDRIVE_DATA_DIR: /data
+      BDRIVE_WEB_DIR: /opt/bdrive/web
+      BDRIVE_HOST: 0.0.0.0
+      BDRIVE_PORT: "8080"
+      BDRIVE_COOKIE_SECURE: "true"
+      BDRIVE_MAX_FILE_BYTES: "${BDRIVE_MAX_FILE_BYTES:-2147483648}"
+      BDRIVE_DEPLOYMENT_MODE: "${BDRIVE_DEPLOYMENT_MODE:-standard}"
+      BDRIVE_MAX_REQUEST_BYTES: "${BDRIVE_MAX_REQUEST_BYTES:-1048576}"
+    volumes:
+      - bdrive-data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on:
+      - bdrive
+    environment:
+      BDRIVE_DOMAIN: "${BDRIVE_DOMAIN:-localhost}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  bdrive-data:
+  caddy-data:
+  caddy-config:

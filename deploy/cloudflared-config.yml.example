@@ -1,0 +1,14 @@
+# Example Cloudflare Tunnel ingress for BDrive (optional deployment mode).
+# Create the tunnel with `cloudflared tunnel create bdrive`, route DNS with
+# `cloudflared tunnel route dns bdrive drive.example.com`, then run:
+#   cloudflared tunnel --config deploy/cloudflared-config.yml run
+# BDrive listens on loopback 8080; Cloudflare terminates TLS and forwards requests.
+tunnel: REPLACE_WITH_TUNNEL_ID
+credentials-file: /etc/cloudflared/REPLACE_WITH_TUNNEL_ID.json
+ingress:
+  - hostname: drive.example.com
+    service: http://127.0.0.1:8080
+    originRequest:
+      connectTimeout: 30s
+      noTLSVerify: false
+  - service: http_status:404

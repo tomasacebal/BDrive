@@ -1,0 +1,42 @@
+[Unit]
+Description=BDrive self-hosted cloud storage
+Documentation=https://github.com/example/bdrive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bdrive
+Group=bdrive
+WorkingDirectory=/opt/bdrive
+Environment=BDRIVE_HOST=127.0.0.1
+Environment=BDRIVE_PORT=8080
+Environment=BDRIVE_DATA_DIR=/var/lib/bdrive
+Environment=BDRIVE_WEB_DIR=/opt/bdrive/web
+Environment=BDRIVE_COOKIE_SECURE=true
+EnvironmentFile=-/etc/bdrive/bdrive.env
+ExecStart=/opt/bdrive/bdrive
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+
+# Hardening: the service only needs its data directory and its own web assets.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/bdrive
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
