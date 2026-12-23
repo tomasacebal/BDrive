@@ -114,14 +114,6 @@ fn validate_chunk_size(requested: Option<i64>) -> i64 needs { sql.Db, std.sys.En
     }
 }
 
-/// Compatibilidad con llamadas existentes: usa el perfil configurado y sin idempotencia explicita.
-pub fn init_upload(ctx: AuthCtx, raw_name: str, declared_size: i64, parent_id: Option<i64>, file_id: Option<i64>) -> UploadInitResponse
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env }
-    fails { sql.Error, AppErr, std.os.Errno, std.sys.IoError }
-{
-    init_upload_with_options(ctx, raw_name, declared_size, parent_id, file_id, Option.None, "", Option.None)?
-}
-
 pub fn init_upload_with_options(
     ctx: AuthCtx,
     raw_name: str,

@@ -8,7 +8,7 @@ struct UserShareRankRow {
     rank_role: str
 }
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 struct VersionCountRow {
     file_id: i64
     n: i64

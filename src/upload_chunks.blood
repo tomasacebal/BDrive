@@ -16,9 +16,9 @@ pub struct UploadCompleteResponse {
     pub checksum: str
 }
 
-fn load_owned_upload(ctx: AuthCtx, upload_id: str) -> UploadRow
-    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
-    fails { sql.Error, AppErr, std.sys.IoError }
+priv fn load_owned_upload(ctx: AuthCtx, upload_id: str) -> UploadRow
+    needs { sql.Db }
+    fails { sql.Error, AppErr }
 {
     if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
     let .Some(session) = upload_by_id(upload_id)? else { fail err_not_found("Upload session not found") }

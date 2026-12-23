@@ -14,7 +14,7 @@ fn test_user(email: str, name: str, role: str, quota: i64) -> UserRow needs { sq
 
 fn upload_text(ctx: AuthCtx, name: str, content: str, parent: Option<i64>) -> FileItem needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { sql.Error, AppErr, std.os.Errno, std.sys.IoError } {
     let bytes: [u8] = content
-    let init = init_upload(ctx, name, bytes.len.to_i64(), parent, Option.None)?
+    let init = init_upload_with_options(ctx, name, bytes.len.to_i64(), parent, Option.None, Option.None, "", Option.None)?
     let _ = upload_chunk(ctx, init.upload_id, 0i64, bytes)?
     let done = complete_upload(ctx, init.upload_id)?
     done.item

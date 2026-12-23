@@ -223,7 +223,7 @@ pub fn print_stdout(text: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-fn print_setup_result(opts: SetupOptions, password: str, generated: bool, cf_written: bool) needs { std.sys.Stdio } fails { CliErr } {
+priv fn print_setup_result(opts: SetupOptions, password: str, generated: bool, cf_written: bool) needs { std.sys.Stdio } fails { CliErr } {
     let mode: str = if opts.tunnel == "cloudflare" { "cloudflare" } else { "standard" }
     let next: str = "bdrive serve --config ${opts.env_file}"
     if opts.json {
@@ -248,7 +248,7 @@ fn print_setup_result(opts: SetupOptions, password: str, generated: bool, cf_wri
     write_stdout("\n\nStart the server:\n  ${next}\n")?
 }
 
-fn setup_apply(opts: SetupOptions, password: str, generated: bool, env_content: str, cf_content: str, cf_needed: bool) -> ()
+priv fn setup_apply(opts: SetupOptions, password: str, generated: bool, env_content: str, cf_content: str, cf_needed: bool) -> ()
     needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { CliErr, sql.Error, AppErr, std.os.Errno, std.sys.IoError }
 {
