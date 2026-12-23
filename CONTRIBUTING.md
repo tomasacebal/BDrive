@@ -27,6 +27,11 @@ blood build bdrive.main --release -o build/bdrive
 ```
 
 On Windows, build with `./scripts/build.ps1` and use `build/bdrive.exe` in the commands below.
+For individual Blood commands on Windows, use `./scripts/blood.ps1 <command>` (for example
+`./scripts/blood.ps1 test`): Blood 0.0.19 hashes POSIX executable bits into package trees, so
+the wrapper temporarily adapts the two affected package hashes in `package.lock` and restores
+the file afterward. If PowerShell blocks local scripts, run
+`powershell -ExecutionPolicy Bypass -File .\scripts\blood.ps1 test`.
 
 ## Quality gates
 

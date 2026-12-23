@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-23T18:26:24.686Z",
+  "timestamp": "2026-12-23T18:55:56.415Z",
   "binary": ".\\build\\bdrive.exe",
   "machine": {
     "platform": "win32",
@@ -13,12 +13,12 @@
     "server_binary_bytes": 7084544,
     "server_binary_mib": 6.76,
     "web_assets_files": 31,
-    "web_assets_bytes": 466665,
+    "web_assets_bytes": 466906,
     "web_assets_mib": 0.45,
     "web_assets_by_group": {
       "js": {
         "files": 10,
-        "bytes": 261521
+        "bytes": 261551
       },
       "html": {
         "files": 1,
@@ -30,17 +30,17 @@
       },
       "css": {
         "files": 1,
-        "bytes": 65282
+        "bytes": 65493
       }
     },
-    "deploy_payload_bytes": 7551209,
+    "deploy_payload_bytes": 7551450,
     "deploy_payload_mib": 7.2
   },
   "ok": true,
   "idle": {
-    "measured_seconds": 5.47,
+    "measured_seconds": 5.4,
     "rss_mib": 8.71,
-    "peak_rss_mib": 8.73,
+    "peak_rss_mib": 8.81,
     "cpu_seconds_consumed": 0,
     "cpu_utilization_percent": 0
   },

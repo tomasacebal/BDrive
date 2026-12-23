@@ -29,15 +29,15 @@ blood build bdrive.main --release -o build/bdrive
 Windows PowerShell:
 
 ```powershell
-$env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
-$env:BLOOD_CC = "$env:LOCALAPPDATA\Programs\LLVM-21.1.8\bin\clang.exe"
-blood pkg fetch
-blood build bdrive.main --release -o build\bdrive.exe
+.\scripts\blood.ps1 pkg fetch
+.\scripts\blood.ps1 build bdrive.main --release -o build\bdrive.exe
 ```
 
-Helper scripts: `scripts/build.sh`, `scripts/build.ps1`, `scripts/dev.ps1`. The build needs
-network access once for `blood pkg fetch`; afterwards `.blood/pkgs` is cached locally. `web/` is
-not compiled and ships beside the executable.
+`scripts/blood.ps1` configures standard Blood/LLVM paths when present and runs commands with
+Windows-compatible package hashes (see [Windows experimental notes](#windows-experimental-notes)).
+`scripts/build.ps1` wraps fetch and build for convenience; `scripts/build.sh` does the same on
+Linux/macOS. The build needs network access once for `blood pkg fetch`; afterwards `.blood/pkgs`
+is cached locally. `web/` is not compiled and ships beside the executable.
 
 ## Run
 
@@ -95,8 +95,9 @@ python scripts/benchmark_web.py --binary build/bdrive --label current --dir-item
 node scripts/measure-footprint.mjs --json-out docs/benchmarks/footprint-current.json
 ```
 
-On Windows use `build\bdrive.exe` and `node tests/cli_e2e.mjs` without `--binary` (it defaults
-to `build\bdrive.exe`).
+On Windows use `build\bdrive.exe`, run `node tests/cli_e2e.mjs` without `--binary` (it defaults
+to `build\bdrive.exe`), and prefix the Blood commands above with `.\scripts\blood.ps1`
+(for example `.\scripts\blood.ps1 check` and `.\scripts\blood.ps1 test`).
 
 Why `blood lint src`: the unfiltered `blood lint` command also reports advice diagnostics from
 pinned third-party Blood packages. `blood lint src` checks BDrive's own sources and exits zero.
@@ -125,6 +126,13 @@ GitHub release. GitHub source archives are generated automatically. See
 
 - Blood for Windows is experimental in 0.0.19. Builds need Clang, `lld-link`, MSVC libraries and
   the Windows SDK. Setting `BLOOD_CC` to the full path of `clang.exe` avoids PATH issues.
+- **Cross-platform `package.lock` hashes:** Blood 0.0.19 includes POSIX executable bits in
+  package tree hashes. `package.lock` stores the Linux/POSIX-canonical hashes so Docker, CI and
+  Linux builds work with plain `blood pkg fetch`. Windows cannot represent POSIX executable bits,
+  so `scripts/blood.ps1` temporarily swaps the two affected package hashes (`bsqlite` and `http`)
+  while Blood runs and restores `package.lock` in a `finally` block. Use
+  `powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1` (or `.\scripts\blood.ps1 ...`)
+  if local script execution is disabled.
 - **Stale bundled std-store workaround:** some Windows 0.0.19 archives were assembled with a
   std-store slightly older than the public `v0.0.19` package sources (for example
   `std.url.View` vs `std.url.UrlView`). If `blood test` or `blood build` reports an
@@ -138,8 +146,8 @@ GitHub release. GitHub source archives are generated automatically. See
   Pop-Location
   $env:BLOOD_STD_STORE = "C:\src\blood-stdstore"
   Remove-Item -Recurse -Force .blood\pkgs
-  blood pkg fetch
-  blood test
+  .\scripts\blood.ps1 pkg fetch
+  .\scripts\blood.ps1 test
   ```
 
   Linux/macOS release archives include a matching std-store. `.gitignore` excludes `.blood/`
@@ -147,9 +155,9 @@ GitHub release. GitHub source archives are generated automatically. See
 
 ## Dependencies and reproducible builds
 
-- `package.lock` pins the Blood package repository commit and content hashes. Do not edit
-  `.blood/pkgs` or `package.lock` manually; use `blood pkg update` deliberately and re-run all
-  gates.
+- `package.lock` pins the Blood package repository commit and content hashes (Linux/POSIX
+  canonical form). Do not edit `.blood/pkgs` or `package.lock` manually; use `blood pkg update`
+  deliberately, regenerate hashes on Linux, and re-run all gates.
 - The Dockerfile, CI and release workflow download Blood `0.0.19` and verify its SHA-256 before
   extracting it.
 - There are no runtime dependencies outside the compiled binary and static `web/` files. The

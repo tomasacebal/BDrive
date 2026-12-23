@@ -177,14 +177,14 @@ Raw data: [footprint-current.json](benchmarks/footprint-current.json).
 | Item | Measured value |
 |---|---:|
 | Native server binary (`build/bdrive.exe`) | 7,084,544 bytes = 6.76 MiB (7.08 MB decimal) |
-| Web assets (31 files) | 466,665 bytes = 0.45 MiB |
-| — JavaScript (10 files) | 261,521 bytes |
-| — CSS (`styles.css`) | 65,282 bytes |
+| Web assets (31 files) | 466,906 bytes = 0.45 MiB |
+| — JavaScript (10 files) | 261,551 bytes |
+| — CSS (`styles.css`) | 65,493 bytes |
 | — static branding/icons/manifest | 138,659 bytes |
 | — `index.html` | 1,203 bytes |
-| Total deploy payload (binary + web) | 7,551,209 bytes = 7.20 MiB |
-| Idle RSS / peak RSS after startup | 8.71 MiB / 8.73 MiB |
-| Idle CPU over 5.47 s window | 0.000 s (0%) |
+| Total deploy payload (binary + web) | 7,551,450 bytes = 7.20 MiB |
+| Idle RSS / peak RSS after startup | 8.71 MiB / 8.81 MiB |
+| Idle CPU over 5.40 s window | 0.000 s (0%) |
 | Peak RSS after admin setup (Argon2id) and 1 MiB upload | 27.88 MiB |
 | Fresh initialized data directory | 428,488 bytes = 418.4 KiB (SQLite DB + WAL) |
 | Data directory after one 1 MiB upload | 1,584,184 bytes = 1,547.1 KiB |

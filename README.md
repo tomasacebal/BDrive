@@ -95,7 +95,7 @@ BDRIVE_DATA_DIR=./data BDRIVE_WEB_DIR=./web ./build/bdrive
 # open http://127.0.0.1:8080
 ```
 
-On Windows use `./scripts/build.ps1` and run `build\bdrive.exe`. See [docs/BUILD.md](docs/BUILD.md).
+On Windows, use `.\scripts\build.ps1` (or `powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1` if local scripts are blocked) and run `build\bdrive.exe`. For individual Blood commands use `.\scripts\blood.ps1 <command>`; it adjusts `package.lock` for Blood 0.0.19's platform-specific package hashes and restores it afterward. See [docs/BUILD.md](docs/BUILD.md).
 
 ## CLI setup
 
@@ -201,7 +201,12 @@ python tests/e2e_advanced.py
 node tests/stress.mjs --duration 12 --workers 12 --seed-items 120 --max-rss-mib 192
 ```
 
-On Windows use `build\bdrive.exe` and the equivalent PowerShell commands. CI runs the same quality gates on Linux, including API/transfer/CLI/stress/browser tests and a Docker build/health smoke test; see [.github/workflows/ci.yml](.github/workflows/ci.yml).
+On Windows use `build\bdrive.exe` instead of `./build/bdrive`. Run Blood commands through
+`.\scripts\blood.ps1` (for example `.\scripts\blood.ps1 test`, or
+`powershell -ExecutionPolicy Bypass -File .\scripts\blood.ps1 test` if script execution is
+blocked); it handles the platform-specific `package.lock` hashes for Blood 0.0.19. CI runs the
+same quality gates on Linux, including API/transfer/CLI/stress/browser tests and a Docker
+build/health smoke test; see [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 ## Performance and footprint
 
@@ -212,7 +217,7 @@ All figures below are measured on the stated hardware; raw JSON and methodology 
 | Area | Measured result |
 |---|---|
 | Deploy payload | Native binary **6.76 MiB** (7,084,544 bytes); web assets **0.45 MiB** (31 files); total **7.20 MiB** |
-| Idle resources | **8.71 MiB** RSS, **0.000 s** CPU over 5.47 s (0%) |
+| Idle resources | **8.71 MiB** RSS, **0.000 s** CPU over 5.40 s (0%) |
 | Peak memory under load | **27.9 MiB** peak RSS after Argon2id setup/1 MiB upload and under sustained stress; stress final RSS **13.2 MiB** |
 | Server CPU under stress | **9.109 s** over 13.68 s elapsed (~66.6% of one core) |
 | Upload speed (sequential) | 1 MiB: **7.46 MiB/s**; 16 MiB: **46.73 MiB/s**; 64 MiB: **49.22 MiB/s** |

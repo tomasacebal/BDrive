@@ -9,11 +9,6 @@
   the Windows hashes while Blood runs, then restores package.lock unchanged.
   Use it for every Blood command on Windows: .\scripts\blood.ps1 test
 #>
-param(
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$BloodArgs
-)
-
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
@@ -54,7 +49,7 @@ try {
         }
     }
 
-    & blood @BloodArgs
+    & blood @args
     $code = $LASTEXITCODE
 } finally {
     if ($swappedLock) {
