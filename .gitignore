@@ -14,5 +14,6 @@ test-results/
 .env
 tests/screenshots/
 tests/__pycache__/
+__pycache__/
 .blood-stdstore/
 
