@@ -1,0 +1,171 @@
+/// Effective access control for owned files, inherited user shares and share-link grants.
+namespace bdrive
+
+pub const RANK_NONE: u8 = 0u8
+pub const RANK_VIEWER: u8 = 1u8
+pub const RANK_EDITOR: u8 = 2u8
+pub const RANK_ADMIN: u8 = 3u8
+pub const RANK_OWNER: u8 = 4u8
+
+pub fn role_name(rank: u8) -> str {
+    if rank >= RANK_OWNER { "owner" }
+    else if rank >= RANK_ADMIN { "admin" }
+    else if rank >= RANK_EDITOR { "editor" }
+    else if rank >= RANK_VIEWER { "viewer" }
+    else { "none" }
+}
+
+pub fn is_within(file: FileRow, ancestor_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let cur: Option<i64> = Option.Some(file.id)
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match cur {
+            .Some(id) => {
+                if id == ancestor_id { return true }
+                match file_by_id(id)? {
+                    .Some(row) => cur = row.parent_id,
+                    .None => return false,
+                }
+            },
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+/// True when the item or any ancestor is in the trash.
+pub fn trashed_effective(file: FileRow) -> bool needs { sql.Db } fails { sql.Error } {
+    if file.trashed_at is .Some(_) { return true }
+    let cur: Option<i64> = file.parent_id
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match cur {
+            .Some(id) => match file_by_id(id)? {
+                .Some(parent) => {
+                    if parent.trashed_at is .Some(_) { return true }
+                    cur = parent.parent_id
+                },
+                .None => return false,
+            },
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+fn share_rank_on(file_id: i64, user_id: i64) -> u8 needs { sql.Db } fails { sql.Error } {
+    let .Some(share) = sql"SELECT id, file_id, user_id, role, created_by, created_at FROM shares WHERE file_id = $file_id AND user_id = $user_id".query_opt<ShareRow>()? else {
+        return RANK_NONE
+    }
+    role_rank(share.role)
+}
+
+/// Computes the highest permission rank the principal has on `file`.
+/// Order: owner (4) > share/ancestor-owner admin (3) > editor (2) > viewer (1).
+/// Trashed items are inaccessible to everyone except their owner.
+pub fn effective_role(ctx: AuthCtx, file: FileRow) -> u8 needs { sql.Db } fails { sql.Error } {
+    let best: u8 = RANK_NONE
+    let file_id: i64 = file.id
+    let owner_id: i64 = file.owner_id
+    if ctx.user_id > 0i64 {
+        if owner_id == ctx.user_id {
+            best = RANK_OWNER
+        } else {
+            // Any ancestor owned by the user grants administrative control over descendants.
+            let cur: Option<i64> = file.parent_id
+            let depth: u64 = 0u64
+            while depth < 256u64 {
+                match cur {
+                    .Some(pid) => match file_by_id(pid)? {
+                        .Some(parent) => {
+                            if parent.owner_id == ctx.user_id && parent.trashed_at is .None {
+                                if best < RANK_ADMIN { best = RANK_ADMIN }
+                                break
+                            }
+                            cur = parent.parent_id
+                        },
+                        .None => break,
+                    },
+                    .None => break,
+                }
+                depth += 1u64
+            }
+            // Direct shares on the item and inherited shares on each ancestor.
+            let cur_id: Option<i64> = Option.Some(file_id)
+            let hops: u64 = 0u64
+            while hops < 256u64 {
+                match cur_id {
+                    .Some(id) => {
+                        let r: u8 = share_rank_on(id, ctx.user_id)?
+                        if r > best { best = r }
+                        match file_by_id(id)? {
+                            .Some(row) => {
+                                if row.parent_id is .None { break }
+                                cur_id = row.parent_id
+                            },
+                            .None => break,
+                        }
+                    },
+                    .None => break,
+                }
+                hops += 1u64
+            }
+        }
+    }
+    if ctx.link_id > 0i64 && ctx.link_file_id > 0i64 {
+        let link_rank: u8 = role_rank(ctx.link_role)
+        if link_rank > best && is_within(file, ctx.link_file_id)? {
+            best = link_rank
+        }
+    }
+    if best == RANK_NONE {
+        return RANK_NONE
+    }
+    // Trashed content is only visible to its owner.
+    if owner_id != ctx.user_id && trashed_effective(file)? {
+        return RANK_NONE
+    }
+    best
+}
+
+pub fn has_any_principal(ctx: AuthCtx) -> bool {
+    ctx.user_id > 0i64 || ctx.link_id > 0i64
+}
+
+/// Loads a file by id (404 when absent).
+pub fn get_file(file_id: i64) -> FileRow needs { sql.Db } fails { sql.Error, AppErr } {
+    match file_by_id(file_id)? {
+        .Some(row) => row,
+        .None => fail err_not_found("Item not found"),
+    }
+}
+
+/// Loads a file and requires at least `min_rank` access on it.
+pub fn accessible_file(ctx: AuthCtx, file_id: i64, min_rank: u8) -> FileRow needs { sql.Db } fails { sql.Error, AppErr } {
+    let file: FileRow = get_file(file_id)?
+    let rank: u8 = effective_role(ctx, file)?
+    if rank >= min_rank {
+        return file
+    }
+    if ctx.user_id <= 0i64 {
+        if ctx.link_id <= 0i64 {
+            fail err_auth("Sign in to continue")
+        }
+        fail err_forbidden("This action is not allowed for this link")
+    }
+    fail err_forbidden("You do not have permission to perform this action")
+}
+
+pub fn require_owner(ctx: AuthCtx, file: FileRow) -> () fails { AppErr } {
+    if ctx.user_id <= 0i64 || file.owner_id != ctx.user_id {
+        if ctx.user_id <= 0i64 { fail err_auth("Sign in to continue") }
+        fail err_forbidden("Only the owner can perform this action")
+    }
+}
+
+/// True when `file` would be visible in the user's My Drive root hierarchy as an own item.
+pub fn is_own_item(ctx: AuthCtx, file: FileRow) -> bool {
+    ctx.user_id > 0i64 && file.owner_id == ctx.user_id
+}

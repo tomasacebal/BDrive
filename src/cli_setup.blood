@@ -1,0 +1,319 @@
+/// Comando `bdrive setup`: configura servidor, perfil de tunnel, primer admin y archivos env.
+namespace bdrive
+
+pub struct SetupOptions {
+    pub port: u16
+    pub host: str
+    pub data_dir: str
+    pub web_dir: str
+    pub public_url: str
+    pub tunnel: str
+    pub email: str
+    pub name: str
+    pub password: Option<str>
+    pub env_file: str
+    pub cloudflared_config: str
+    pub force: bool
+    pub json: bool
+}
+
+fn default_setup_options() -> SetupOptions {
+    SetupOptions {
+        port: 8080u16,
+        host: "127.0.0.1",
+        data_dir: "data",
+        web_dir: "web",
+        public_url: "",
+        tunnel: "none",
+        email: "admin@example.com",
+        name: "Administrator",
+        password: Option.None,
+        env_file: "bdrive.env",
+        cloudflared_config: "cloudflared-config.yml",
+        force: false,
+        json: false,
+    }
+}
+
+pub fn parse_port(raw: str) -> u16 fails { CliErr } {
+    if raw.len() == 0u64 || raw.len() > 5u64 { fail cli_err("Port must be between 1 and 65535") }
+    let parsed: u64 = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail cli_err("Port must be between 1 and 65535"),
+        std.Overflow {} => fail cli_err("Port must be between 1 and 65535"),
+    }
+    if parsed == 0u64 || parsed > 65_535u64 { fail cli_err("Port must be between 1 and 65535") }
+    parsed.to_u16()
+}
+
+pub fn normalize_host(raw: str) -> str fails { CliErr } {
+    let h: str = raw.trim().lower()
+    if h == "127.0.0.1" || h == "localhost" { return "127.0.0.1" }
+    if h == "0.0.0.0" || h == "::" { return "0.0.0.0" }
+    fail cli_err("Bind host must be 127.0.0.1, localhost, 0.0.0.0 or ::")
+}
+
+pub fn normalize_tunnel(raw: str) -> str fails { CliErr } {
+    let v: str = raw.trim().lower()
+    if v == "cloudflare" || v == "yes" || v == "on" || v == "true" || v == "1" { return "cloudflare" }
+    if v == "none" || v == "no" || v == "off" || v == "false" || v == "0" || v == "standard" { return "none" }
+    fail cli_err("Tunnel must be 'cloudflare' or 'none'")
+}
+
+pub fn split_long_flag(token: str) -> (str, Option<str>) fails { CliErr } {
+    if !token.starts_with("--") || token.len() <= 2u64 { fail cli_err("Invalid option: ${token}") }
+    try {
+        let pair = std.text.split_once(token, "=")?
+        (pair.before.clone(), Option.Some(pair.after.clone()))
+    } catch {
+        std.NotFound {} => (token.clone(), Option.None),
+    }
+}
+
+pub fn take_value(args: Vec<str>, index: u64, inline: Option<str>, flag: str) -> (str, u64) fails { CliErr } {
+    match inline {
+        .Some(v) => (v.clone(), index),
+        .None => {
+            let next: u64 = index + 1u64
+            if next >= args.len() { fail cli_err("Option ${flag} requires a value") }
+            (args[next].clone(), next)
+        },
+    }
+}
+
+/// Parsea los flags de `bdrive setup`. Soporta `--flag valor` y `--flag=valor`.
+pub fn parse_setup_args(args: Vec<str>) -> SetupOptions fails { CliErr } {
+    let opts: SetupOptions = default_setup_options()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let token: str = args[i].clone()
+        let (flag, inline): (str, Option<str>) = split_long_flag(token)?
+        if flag == "--force" { opts.force = true; i += 1u64; continue }
+        if flag == "--json" { opts.json = true; i += 1u64; continue }
+        if flag == "--cloudflare-tunnel" { opts.tunnel = "cloudflare"; i += 1u64; continue }
+        if flag == "--no-tunnel" { opts.tunnel = "none"; i += 1u64; continue }
+        let known: bool = flag == "--port" || flag == "--host" || flag == "--data-dir" || flag == "--web-dir"
+            || flag == "--url" || flag == "--tunnel" || flag == "--email" || flag == "--name"
+            || flag == "--password" || flag == "--env-file" || flag == "--cloudflared-config"
+        if !known { fail cli_err("Unknown setup option: ${flag}") }
+        let pair = take_value(args, i, inline, flag)?
+        let value: str = pair.0
+        let used: u64 = pair.1
+        if flag == "--port" { opts.port = parse_port(value)? }
+        else if flag == "--host" { opts.host = normalize_host(value)? }
+        else if flag == "--data-dir" { opts.data_dir = value }
+        else if flag == "--web-dir" { opts.web_dir = value }
+        else if flag == "--url" { opts.public_url = value.trim().clone() }
+        else if flag == "--tunnel" { opts.tunnel = normalize_tunnel(value)? }
+        else if flag == "--email" { opts.email = value.trim().lower() }
+        else if flag == "--name" { opts.name = value.trim().clone() }
+        else if flag == "--password" { opts.password = Option.Some(value.clone()) }
+        else if flag == "--env-file" { opts.env_file = value.trim().clone() }
+        else if flag == "--cloudflared-config" { opts.cloudflared_config = value.trim().clone() }
+        else { fail cli_err("Unknown setup option: ${flag}") }
+        i = used + 1u64
+    }
+    validate_setup_options(opts)?
+}
+
+fn validate_setup_options(opts: SetupOptions) -> SetupOptions fails { CliErr } {
+    let out: SetupOptions = opts.clone()
+    if out.name.len() == 0u64 || out.name.len() > 100u64 { fail cli_err("Admin name must be between 1 and 100 characters") }
+    let email: str = try {
+        valid_email(out.email)?
+    } catch { AppErr { message, .. } => fail cli_err(message) }
+    out.email = email
+    if out.data_dir.len() == 0u64 || out.web_dir.len() == 0u64 { fail cli_err("Data and web directories cannot be empty") }
+    if !env_file_value_ok(out.data_dir) || !env_file_value_ok(out.web_dir) || !env_file_value_ok(out.env_file) || !env_file_value_ok(out.cloudflared_config) {
+        fail cli_err("Paths cannot contain newlines or control characters")
+    }
+    if out.public_url.len() == 0u64 {
+        if out.tunnel == "cloudflare" {
+            fail cli_err("Cloudflare Tunnel mode requires --url https://your-hostname")
+        }
+        out.public_url = "http://127.0.0.1:${out.port}"
+    }
+    if !valid_public_url(out.public_url) { fail cli_err("Public URL must be a valid http:// or https:// URL without spaces") }
+    if out.tunnel == "cloudflare" && !url_starts_https(out.public_url) {
+        fail cli_err("Cloudflare Tunnel mode requires an https:// public URL")
+    }
+    if out.tunnel == "cloudflare" && host_from_url(out.public_url).len() == 0u64 {
+        fail cli_err("Could not determine hostname from public URL")
+    }
+    if out.password is .Some(pw) {
+        try { validate_password(pw)? } catch { AppErr { message, .. } => fail cli_err(message) }
+    }
+    out
+}
+
+fn random_password() -> str needs { std.sys.Random } fails { CliErr } {
+    let alphabet: str = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    let length: u64 = 20u64
+    let attempt: u64 = 0u64
+    while attempt < 8u64 {
+        let raw: Vec<u8> = try {
+            std.sys.Random.bytes(length)?
+        } catch {
+            std.os.Errno { .. } => fail cli_err("Could not generate random password"),
+        }
+        let password: str = ""
+        for i in 0..raw.len() {
+            let idx: u64 = raw[i].to_u64() % alphabet.len()
+            password.push(alphabet[idx..idx + 1u64])
+        }
+        let valid: bool = try { validate_password(password)?; true } catch { AppErr { .. } => false }
+        if valid { return password }
+        attempt += 1u64
+    }
+    fail cli_err("Could not generate a valid random password")
+}
+
+fn setup_env_entries(opts: SetupOptions) -> Vec<(str, str)> {
+    let mode: str = if opts.tunnel == "cloudflare" { "cloudflare" } else { "standard" }
+    let secure: str = if url_starts_https(opts.public_url) { "true" } else { "false" }
+    [
+        ("BDRIVE_HOST", opts.host.clone()),
+        ("BDRIVE_PORT", "${opts.port}"),
+        ("BDRIVE_DATA_DIR", opts.data_dir.clone()),
+        ("BDRIVE_WEB_DIR", opts.web_dir.clone()),
+        ("BDRIVE_PUBLIC_URL", opts.public_url.clone()),
+        ("BDRIVE_TUNNEL_MODE", opts.tunnel.clone()),
+        ("BDRIVE_DEPLOYMENT_MODE", mode),
+        ("BDRIVE_COOKIE_SECURE", secure),
+        ("BDRIVE_MAX_FILE_BYTES", "2147483648"),
+        ("BDRIVE_MAX_REQUEST_BYTES", "1048576"),
+    ]
+}
+
+fn setup_env_patch(opts: SetupOptions) -> std.sys.EnvPatch fails { CliErr } {
+    let patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+    for pair in setup_env_entries(opts) {
+        let (key, value): (str, str) = pair
+        patch = patch_set(patch, key, value)?
+    }
+    patch
+}
+
+fn setup_env_content(opts: SetupOptions) -> str fails { CliErr } {
+    env_file_content("# BDrive configuration generated by `bdrive setup`.\n# Load automatically as ./bdrive.env or pass --config <file>.\n", setup_env_entries(opts))?
+}
+
+fn cloudflared_content(opts: SetupOptions) -> str fails { CliErr } {
+    let host: str = host_from_url(opts.public_url)
+    if host.len() == 0u64 { fail cli_err("Could not determine Cloudflare hostname from public URL") }
+    "# Cloudflare Tunnel ingress generated by `bdrive setup`.\n# Create a tunnel, replace the placeholders, then run: cloudflared tunnel --config ${opts.cloudflared_config} run\ntunnel: REPLACE_WITH_TUNNEL_ID\ncredentials-file: /etc/cloudflared/REPLACE_WITH_TUNNEL_ID.json\ningress:\n  - hostname: ${host}\n    service: http://127.0.0.1:${opts.port}\n    originRequest:\n      connectTimeout: 30s\n      noTLSVerify: false\n  - service: http_status:404\n"
+}
+
+fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliErr } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail cli_err("Could not write to standard output"),
+    }
+}
+
+pub fn print_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        write_stdout(text)?
+        true
+    } catch {
+        CliErr { .. } => false,
+    }
+}
+
+fn print_setup_result(opts: SetupOptions, password: str, generated: bool, cf_written: bool) needs { std.sys.Stdio } fails { CliErr } {
+    let mode: str = if opts.tunnel == "cloudflare" { "cloudflare" } else { "standard" }
+    let next: str = "bdrive serve --config ${opts.env_file}"
+    if opts.json {
+        let cf_json: str = if cf_written { "\"${json_escape(opts.cloudflared_config)}\"" } else { "null" }
+        let secure: bool = url_starts_https(opts.public_url)
+        let out: str = "{\"ok\":true,\"public_url\":\"${json_escape(opts.public_url)}\",\"host\":\"${json_escape(opts.host)}\",\"port\":${opts.port},\"tunnel\":\"${json_escape(opts.tunnel)}\",\"deployment_mode\":\"${mode}\",\"cookie_secure\":${if secure { "true" } else { "false" }},\"data_dir\":\"${json_escape(opts.data_dir)}\",\"web_dir\":\"${json_escape(opts.web_dir)}\",\"env_file\":\"${json_escape(opts.env_file)}\",\"cloudflared_config\":${cf_json},\"admin\":{\"name\":\"${json_escape(opts.name)}\",\"email\":\"${json_escape(opts.email)}\",\"password\":\"${json_escape(password)}\",\"password_generated\":${if generated { "true" } else { "false" }}},\"next_command\":\"${json_escape(next)}\"}"
+        write_stdout("${out}\n")?
+        return
+    }
+    write_stdout("BDrive setup complete\n")?
+    write_stdout("  Public URL:  ${opts.public_url}\n")?
+    write_stdout("  Listen:      ${opts.host}:${opts.port}\n")?
+    write_stdout("  Tunnel:      ${opts.tunnel}\n")?
+    write_stdout("  Mode:        ${mode}\n")?
+    write_stdout("  Data dir:    ${opts.data_dir}\n")?
+    write_stdout("  Web dir:     ${opts.web_dir}\n")?
+    write_stdout("  Config:      ${opts.env_file}\n")?
+    if cf_written { write_stdout("  Cloudflare:  ${opts.cloudflared_config}\n")? }
+    write_stdout("  Admin:       ${opts.name} <${opts.email}>\n")?
+    write_stdout("  Password:    ${password}")?
+    if generated { write_stdout("  (auto-generated, shown once)")? }
+    write_stdout("\n\nStart the server:\n  ${next}\n")?
+}
+
+fn setup_apply(opts: SetupOptions, password: str, generated: bool, env_content: str, cf_content: str, cf_needed: bool) -> ()
+    needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { CliErr, sql.Error, AppErr, std.os.Errno, std.sys.IoError }
+{
+    if !std.sys.Fs.exists(std.path.join(opts.web_dir, "index.html"))? {
+        fail cli_err("Web directory '${opts.web_dir}' does not contain index.html; pass --web-dir")
+    }
+    if std.sys.Fs.exists(opts.env_file)? && !opts.force {
+        fail cli_err("Config file '${opts.env_file}' already exists; pass --force to overwrite")
+    }
+    if cf_needed && std.sys.Fs.exists(opts.cloudflared_config)? && !opts.force {
+        fail cli_err("Cloudflare config '${opts.cloudflared_config}' already exists; pass --force to overwrite")
+    }
+    std.sys.Fs.make_dir_all(data_dir())?
+    ensure_storage_dirs()?
+    init_db()?
+    if user_count()? > 0i64 {
+        fail cli_err("This data directory is already initialized; bdrive setup only creates the first administrator")
+    }
+    write_config_file(opts.env_file, env_content)?
+    if cf_needed { write_config_file(opts.cloudflared_config, cf_content)? }
+    let hash: str = hash_password(password)?
+    let now: i64 = now_ms()
+    let id: i64 = sql"INSERT INTO users(email, name, password_hash, role, quota_bytes, disabled, created_at, updated_at, last_login_at) VALUES(${opts.email}, ${opts.name}, $hash, 'admin', ${DEFAULT_QUOTA_BYTES}, 0, $now, $now, $now) RETURNING id".returning_one<IdRow>()?.id
+    let _ = log_activity(Option.Some(id), opts.name, Option.None, "instance_initialized", "Initialized by bdrive setup")?
+    let user: UserRow = match user_by_id(id)? {
+        .Some(row) => row,
+        .None => fail cli_err("Could not load the created administrator account"),
+    }
+    let admin_ctx: AuthCtx = ctx_from_user(user)
+    let mode: str = if opts.tunnel == "cloudflare" { "cloudflare" } else { "standard" }
+    let _ = update_settings(admin_ctx, SettingsPatchReq { deployment_mode: Option.Some(mode) })?
+    print_setup_result(opts, password, generated, cf_needed)?
+}
+
+/// Ejecuta `bdrive setup`. Imprime errores por stderr y devuelve codigo de salida.
+pub fn run_setup(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+{
+    let opts: SetupOptions = try {
+        parse_setup_args(args)?
+    } catch {
+        CliErr { message } => {
+            std.sys.Stdio.eprintln("BDrive setup error: ${message}")
+            return 1u8
+        },
+    }
+    let generated: bool = opts.password is .None
+    let password: str = match opts.password {
+        .Some(pw) => pw,
+        .None => try { random_password()? } catch { CliErr { message } => { std.sys.Stdio.eprintln("BDrive setup error: ${message}"); return 1u8 } },
+    }
+    let cf_needed: bool = opts.tunnel == "cloudflare"
+    let env_content: str = try { setup_env_content(opts)? } catch { CliErr { message } => { std.sys.Stdio.eprintln("BDrive setup error: ${message}"); return 1u8 } }
+    let cf_content: str = if cf_needed { try { cloudflared_content(opts)? } catch { CliErr { message } => { std.sys.Stdio.eprintln("BDrive setup error: ${message}"); return 1u8 } } } else { "" }
+    let patch: std.sys.EnvPatch = try { setup_env_patch(opts)? } catch { CliErr { message } => { std.sys.Stdio.eprintln("BDrive setup error: ${message}"); return 1u8 } }
+    let db_path: str = std.path.join(opts.data_dir, "bdrive.db")
+    let outcome: bool = try {
+        provide { std.sys.Env.Overlay(move patch), sql.sqlite.Open(db_path, .{}) } {
+            setup_apply(opts, password, generated, env_content, cf_content, cf_needed)?
+        }
+        true
+    } catch {
+        CliErr { message } => { std.sys.Stdio.eprintln("BDrive setup error: ${message}"); false },
+        AppErr { message, .. } => { std.sys.Stdio.eprintln("BDrive setup error: ${message}"); false },
+        _ => { std.sys.Stdio.eprintln("BDrive setup error: could not initialize storage, database or files"); false },
+    }
+    if outcome { 0u8 } else { 1u8 }
+}

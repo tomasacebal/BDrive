@@ -1,0 +1,203 @@
+/// Comando `bdrive serve`: carga configuracion opcional y ejecuta el servidor HTTP nativo.
+namespace bdrive
+
+pub struct ServeOptions {
+    pub port: Option<u16>
+    pub host: Option<str>
+    pub data_dir: Option<str>
+    pub web_dir: Option<str>
+    pub config: Option<str>
+    pub no_config: bool
+}
+
+fn default_serve_options() -> ServeOptions {
+    ServeOptions {
+        port: Option.None,
+        host: Option.None,
+        data_dir: Option.None,
+        web_dir: Option.None,
+        config: Option.None,
+        no_config: false,
+    }
+}
+
+pub fn parse_serve_args(args: Vec<str>) -> ServeOptions fails { CliErr } {
+    let opts: ServeOptions = default_serve_options()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let token: str = args[i].clone()
+        let (flag, inline): (str, Option<str>) = split_long_flag(token)?
+        if flag == "--no-config" { opts.no_config = true; i += 1u64; continue }
+        let known: bool = flag == "--port" || flag == "--host" || flag == "--data-dir" || flag == "--web-dir" || flag == "--config"
+        if !known { fail cli_err("Unknown serve option: ${flag}") }
+        let pair = take_value(args, i, inline, flag)?
+        let value: str = pair.0
+        let used: u64 = pair.1
+        if flag == "--port" { opts.port = Option.Some(parse_port(value)?) }
+        else if flag == "--host" { opts.host = Option.Some(normalize_host(value)?) }
+        else if flag == "--data-dir" { opts.data_dir = Option.Some(value) }
+        else if flag == "--web-dir" { opts.web_dir = Option.Some(value) }
+        else if flag == "--config" { opts.config = Option.Some(value.trim().clone()) }
+        else { fail cli_err("Unknown serve option: ${flag}") }
+        i = used + 1u64
+    }
+    opts
+}
+
+pub fn env_port() -> u16 needs { std.sys.Env } {
+    let raw: str = env_or("BDRIVE_PORT", "8080")
+    let parsed: u64 = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => 8080u64,
+        std.Overflow {} => 8080u64,
+    }
+    if parsed == 0u64 || parsed > 65_535u64 { 8080u16 } else { parsed.to_u16() }
+}
+
+pub fn env_bind_addr() -> u32 needs { std.sys.Env } {
+    let host: str = env_or("BDRIVE_HOST", "127.0.0.1")
+    if host == "0.0.0.0" || host == "::" { http.ANY_ADDR } else { http.LOOPBACK }
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn config_path_for(opts: ServeOptions) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { CliErr } {
+    if opts.no_config { return Option.None }
+    if opts.config is .Some(path) {
+        if !fs_exists(path) { fail cli_err("Config file not found: ${path}") }
+        return Option.Some(path.clone())
+    }
+    if std.sys.Env.var("BDRIVE_ENV_FILE") is .Some(raw) {
+        let path: str = raw.trim()
+        if path.len() > 0u64 {
+            if !fs_exists(path) { fail cli_err("Config file not found: ${path}") }
+            return Option.Some(path)
+        }
+    }
+    if fs_exists("bdrive.env") { return Option.Some("bdrive.env") }
+    Option.None
+}
+
+fn build_serve_patch(opts: ServeOptions) -> std.sys.EnvPatch needs { std.sys.Env, std.sys.Fs } fails { CliErr } {
+    let patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+    match config_path_for(opts)? {
+        .Some(path) => {
+            let entries: Vec<ConfigEntry> = parse_env_file(path)?
+            for entry in entries {
+                if std.sys.Env.var(entry.key) is .None {
+                    patch = patch_set(patch, entry.key, entry.value)?
+                }
+            }
+        },
+        .None => (),
+    }
+    if opts.port is .Some(p) { patch = patch_set(patch, "BDRIVE_PORT", "${p}")? }
+    if opts.host is .Some(h) { patch = patch_set(patch, "BDRIVE_HOST", h)? }
+    if opts.data_dir is .Some(d) { patch = patch_set(patch, "BDRIVE_DATA_DIR", d)? }
+    if opts.web_dir is .Some(w) { patch = patch_set(patch, "BDRIVE_WEB_DIR", w)? }
+    patch
+}
+
+fn serve_instance() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll }
+{
+    try {
+        std.sys.Fs.make_dir_all(data_dir())?
+        ensure_storage_dirs()?
+        let db_path: str = std.path.join(data_dir(), "bdrive.db")
+        let port: u16 = env_port()
+        let addr: u32 = env_bind_addr()
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_db()?
+            let _uploads_cleaned: bool = try {
+                cleanup_expired_uploads()?
+                true
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("BDrive warning: expired uploads could not be cleaned at startup")
+                    false
+                },
+            }
+            let _archives_cleaned: bool = try {
+                cleanup_expired_archives()?
+                true
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("BDrive warning: expired archives could not be cleaned at startup")
+                    false
+                },
+            }
+            provide { ApiService } {
+                let shown_host: str = if addr == http.ANY_ADDR { "0.0.0.0" } else { "127.0.0.1" }
+                std.sys.Stdio.eprintln("BDrive listening on http://${shown_host}:${port}")
+                let options: http.ServeOptions = http.ServeOptions {
+                    addr,
+                    config: http.Config { max_body: server_max_request_bytes().to_u64() },
+                    tick_ms: Option.Some(60_000u64),
+                }
+                try {
+                    http.serve_with(port, options, |_ms: u64| -> http.TickAction {
+                        let cleaned: bool = try {
+                            cleanup_expired_uploads()?
+                            cleanup_expired_archives()?
+                            true
+                        } catch {
+                            _ => {
+                                std.sys.Stdio.eprintln("BDrive warning: periodic cleanup failed")
+                                false
+                            },
+                        }
+                        let _ = cleaned
+                        http.TickAction.Continue
+                    })?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("BDrive could not bind or serve on port ${port}")
+                        1u8
+                    },
+                    err => {
+                        std.sys.Stdio.eprintln("BDrive HTTP error: ${std.text.show(err)}")
+                        1u8
+                    },
+                }
+            }
+        }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("BDrive failed to start; check BDRIVE_DATA_DIR, BDRIVE_WEB_DIR and BDRIVE_PORT")
+            1u8
+        },
+    }
+}
+
+pub fn run_serve(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll }
+{
+    let opts: ServeOptions = try {
+        parse_serve_args(args)?
+    } catch {
+        CliErr { message } => {
+            std.sys.Stdio.eprintln("BDrive serve error: ${message}")
+            return 1u8
+        },
+    }
+    let patch: std.sys.EnvPatch = try {
+        build_serve_patch(opts)?
+    } catch {
+        CliErr { message } => {
+            std.sys.Stdio.eprintln("BDrive serve error: ${message}")
+            return 1u8
+        },
+    }
+    provide { std.sys.Env.Overlay(move patch) } {
+        serve_instance()
+    }
+}

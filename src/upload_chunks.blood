@@ -1,0 +1,213 @@
+/// Recepcion idempotente de chunks y finalizacion atomica de uploads reanudables.
+namespace bdrive
+
+@derive(std.Json)
+pub struct UploadChunkResponse {
+    pub upload_id: str
+    pub chunk_index: i64
+    pub received: i64
+    pub declared_size: i64
+}
+
+@derive(std.Json)
+pub struct UploadCompleteResponse {
+    pub item: FileItem
+    pub version_no: i64
+    pub checksum: str
+}
+
+fn load_owned_upload(ctx: AuthCtx, upload_id: str) -> UploadRow
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError }
+{
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    let .Some(session) = upload_by_id(upload_id)? else { fail err_not_found("Upload session not found") }
+    if !upload_belongs(ctx, session) { fail err_forbidden("This upload belongs to another session") }
+    session
+}
+
+fn refresh_received(upload_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE upload_sessions SET received_bytes = (SELECT COALESCE(SUM(size_bytes), 0) FROM upload_chunks WHERE upload_id = $upload_id) WHERE id = $upload_id".exec()?
+    sql"SELECT received_bytes FROM upload_sessions WHERE id = $upload_id".scalar<i64>() ?? 0i64
+}
+
+fn validate_chunk_checksum(checksum_opt: Option<str>, actual: str) -> () fails { AppErr } {
+    match checksum_opt {
+        .None => (),
+        .Some(raw) => {
+            let t: str = raw.trim().lower()
+            if t.len() == 0u64 { return }
+            if t.len() != 64u64 { fail err_bad("Chunk checksum must be a 64-character SHA-256 hex digest") }
+            for i in 0..t.len() {
+                let b: u8 = t.byte(i)
+                let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+                if !ok { fail err_bad("Chunk checksum must be a 64-character SHA-256 hex digest") }
+            }
+            if t != actual { fail AppErr { status: 400u16, code: "chunk_checksum_mismatch", message: "Chunk checksum does not match the received bytes" } }
+        },
+    }
+}
+
+fn upload_chunk_core(
+    ctx: AuthCtx, upload_id: str, index: i64, offset_check: Option<i64>, bytes: [u8], checksum_opt: Option<str>,
+) -> UploadChunkResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError }
+{
+    let session: UploadRow = load_owned_upload(ctx, upload_id)?
+    if session.completed_at is .Some(_) { fail err_conflict("upload_completed", "This upload has already been completed") }
+    if session.expires_at <= now_ms() {
+        discard_upload(session)?
+        fail err_not_found("Upload session expired")
+    }
+    if index < 0i64 || index >= session.chunk_count { fail err_bad("Chunk index is out of range") }
+    let offset: i64 = index * session.chunk_size
+    if offset_check is .Some(expected_offset) && expected_offset != offset {
+        fail err_conflict("offset_mismatch", "Chunk offset does not match the session chunk layout")
+    }
+    let remaining: i64 = session.declared_size - offset
+    let expected_size: i64 = if remaining < session.chunk_size { remaining } else { session.chunk_size }
+    let actual_hash: str = sha256_hex(bytes)
+    validate_chunk_checksum(checksum_opt, actual_hash)?
+    let existing: Option<UploadChunkRow> = sql"SELECT chunk_index, offset_bytes, size_bytes, checksum FROM upload_chunks WHERE upload_id = $upload_id AND chunk_index = $index".query_opt<UploadChunkRow>()?
+    if existing is .Some(row) {
+        if row.size_bytes == bytes.len.to_i64() && row.checksum == actual_hash {
+            let received: i64 = sql"SELECT received_bytes FROM upload_sessions WHERE id = $upload_id".scalar<i64>() ?? session.received_bytes
+            return UploadChunkResponse { upload_id: upload_id.clone(), chunk_index: index, received, declared_size: session.declared_size }
+        }
+        fail err_conflict("chunk_conflict", "A different chunk was already stored at this index")
+    }
+    if bytes.len.to_i64() != expected_size {
+        fail err_bad("Chunk size does not match the expected size of ${expected_size} bytes")
+    }
+    if ctx.user_id <= 0i64 && session.parent_id is .Some(pid) && session.file_id is .None {
+        let _ = accessible_file(ctx, pid, RANK_EDITOR)?
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(blob_path(session.blob_id), std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let written: u64 = std.sys.Fs.write_at(fd, offset.to_u64(), bytes)?
+    if written != bytes.len {
+        fail AppErr { status: 500u16, code: "write_failed", message: "Could not write upload chunk" }
+    }
+    let now: i64 = now_ms()
+    let _ = sql"INSERT INTO upload_chunks(upload_id, chunk_index, offset_bytes, size_bytes, checksum, received_at) VALUES($upload_id, $index, $offset, ${bytes.len.to_i64()}, $actual_hash, $now)".exec()?
+    let received: i64 = refresh_received(upload_id)?
+    UploadChunkResponse { upload_id: upload_id.clone(), chunk_index: index, received, declared_size: session.declared_size }
+}
+
+/// Compatibilidad con el protocolo secuencial historico basado en `offset`.
+pub fn upload_chunk(ctx: AuthCtx, upload_id: str, offset: i64, bytes: [u8]) -> UploadChunkResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError }
+{
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    let .Some(session) = upload_by_id(upload_id)? else { fail err_not_found("Upload session not found") }
+    if !upload_belongs(ctx, session) { fail err_forbidden("This upload belongs to another session") }
+    if offset < 0i64 || offset % session.chunk_size != 0i64 {
+        fail err_conflict("offset_mismatch", "Chunk offset is not aligned to the session chunk size")
+    }
+    upload_chunk_core(ctx, upload_id, offset / session.chunk_size, Option.Some(offset), bytes, Option.None)?
+}
+
+/// Protocolo por indice con verificacion opcional de checksum SHA-256 del chunk.
+pub fn upload_chunk_at(ctx: AuthCtx, upload_id: str, index: i64, bytes: [u8], checksum_opt: Option<str>) -> UploadChunkResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError }
+{
+    upload_chunk_core(ctx, upload_id, index, Option.None, bytes, checksum_opt)?
+}
+
+fn complete_response_for(ctx: AuthCtx, file_id: i64, version_no: i64, checksum: str) -> UploadCompleteResponse
+    needs { sql.Db } fails { sql.Error, AppErr }
+{
+    match file_by_id(file_id)? {
+        .Some(file) => UploadCompleteResponse { item: file_item_for(ctx, file)?, version_no, checksum: checksum.clone() },
+        .None => fail err_not_found("Completed file no longer exists"),
+    }
+}
+
+fn drop_invalid_chunk(upload_id: str, index: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM upload_chunks WHERE upload_id = $upload_id AND chunk_index = $index".exec()?
+    let _ = refresh_received(upload_id)?
+}
+
+fn finalize_upload_db(ctx: AuthCtx, session: UploadRow, checksum: str, now: i64) -> (i64, i64)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let size: i64 = session.declared_size
+    let mime: str = session.mime.clone()
+    let version_no: i64 = 1i64
+    let file_id: i64 = 0i64
+    if session.file_id is .Some(fid) {
+        let file: FileRow = accessible_file(ctx, fid, RANK_EDITOR)?
+        if file.kind != "file" { fail err_bad("Target is not a file") }
+        if trashed_effective(file)? { fail err_not_found("File is in trash") }
+        ensure_quota(file.owner_id, size)?
+        let (updated, version) = append_version(ctx, file, session.blob_id, size, checksum, mime)?
+        version_no = version.version_no
+        file_id = updated.id
+        let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(updated.id), "uploaded", "Uploaded version ${version.version_no}")?
+    } else {
+        match session.parent_id {
+            .Some(pid) => {
+                let parent: FileRow = accessible_file(ctx, pid, RANK_EDITOR)?
+                if parent.kind != "folder" { fail err_bad("Destination is not a folder") }
+                if trashed_effective(parent)? { fail err_not_found("Destination folder is in trash") }
+            },
+            .None => {
+                require_auth(ctx)?
+                if ctx.link_id > 0i64 && ctx.user_id <= 0i64 { fail err_forbidden("A link cannot upload to My Drive") }
+            },
+        }
+        ensure_quota(session.owner_id, size)?
+        file_id = sql"INSERT INTO files(owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at) VALUES(${session.owner_id}, ${session.parent_id}, ${session.name}, 'file', $mime, $size, 0, $now, $now) RETURNING id".returning_one<IdRow>()?.id
+        let version_id: i64 = sql"INSERT INTO file_versions(file_id, version_no, blob_id, size_bytes, checksum, mime, created_at, created_by, created_by_name) VALUES($file_id, 1, ${session.blob_id}, $size, $checksum, $mime, $now, ${ctx.actor_user_id}, ${ctx.actor_name}) RETURNING id".returning_one<IdRow>()?.id
+        let _ = sql"UPDATE files SET current_version_id = $version_id WHERE id = $file_id".exec()?
+        let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "uploaded", "Uploaded ${session.name}")?
+    }
+    let _ = sql"UPDATE upload_sessions SET completed_at = $now, completed_file_id = $file_id, completed_version_no = $version_no, checksum = $checksum WHERE id = ${session.id}".exec()?
+    let _ = sql"DELETE FROM upload_chunks WHERE upload_id = ${session.id}".exec()?
+    (file_id, version_no)
+}
+
+pub fn complete_upload(ctx: AuthCtx, upload_id: str) -> UploadCompleteResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError }
+{
+    let session: UploadRow = load_owned_upload(ctx, upload_id)?
+    if session.completed_at is .Some(_) {
+        let fid: i64 = session.completed_file_id ?? 0i64
+        let vno: i64 = session.completed_version_no ?? 1i64
+        return complete_response_for(ctx, fid, vno, session.checksum)?
+    }
+    if session.expires_at <= now_ms() {
+        discard_upload(session)?
+        fail err_not_found("Upload session expired")
+    }
+    let n: i64 = sql"SELECT COUNT(*) FROM upload_chunks WHERE upload_id = $upload_id".scalar<i64>()?
+    let total: i64 = sql"SELECT COALESCE(SUM(size_bytes), 0) FROM upload_chunks WHERE upload_id = $upload_id".scalar<i64>()?
+    if n != session.chunk_count || total != session.declared_size {
+        fail err_bad("Upload is incomplete")
+    }
+    let chunks: Vec<UploadChunkRow> = sql"SELECT chunk_index, offset_bytes, size_bytes, checksum FROM upload_chunks WHERE upload_id = $upload_id ORDER BY chunk_index".query_as<UploadChunkRow>()?
+    let (checksum, bad_index): (str, i64) = verify_blob_chunks(session.blob_id, session.chunk_size.to_u64(), chunks.view_of())?
+    if bad_index >= 0i64 {
+        drop_invalid_chunk(upload_id, bad_index)?
+        fail AppErr { status: 422u16, code: "integrity_mismatch", message: "Stored content failed chunk verification; retry the failed chunk" }
+    }
+    if session.checksum.len() > 0u64 && checksum != session.checksum {
+        fail AppErr { status: 422u16, code: "checksum_mismatch", message: "The completed file checksum does not match the expected value" }
+    }
+    let now: i64 = now_ms()
+    let outcome: (i64, i64) = sql.tx_write(|mut tx: sql.Tx| -> (i64, i64) {
+        let tid: u64 = tx.id()
+        provide { sql.InTx(tid) } {
+            finalize_upload_db(ctx, session, checksum.clone(), now)?
+        }
+    })?
+    let mut_file_id: i64 = outcome.0
+    let mut_version_no: i64 = outcome.1
+    let file: FileRow = get_file(mut_file_id)?
+    UploadCompleteResponse { item: file_item_for(ctx, file)?, version_no: mut_version_no, checksum }
+}

@@ -1,0 +1,689 @@
+/// File and folder domain logic: browsing, metadata, hierarchy operations, trash, search and versions.
+namespace bdrive
+
+@derive(std.Json)
+pub struct FileItem {
+    pub id: i64
+    pub name: str
+    pub kind: str
+    pub mime: str
+    pub size: i64
+    pub owner_id: i64
+    pub owner_name: str
+    pub parent_id: Option<i64>
+    pub starred: bool
+    pub shared: bool
+    pub trashed: bool
+    pub trashed_at: Option<i64>
+    pub created_at: i64
+    pub updated_at: i64
+    pub accessed_at: Option<i64>
+    pub role: str
+    pub is_owner: bool
+    pub preview_kind: str
+    pub version_count: i64
+}
+
+@derive(std.Json)
+pub struct Crumb {
+    pub id: i64
+    pub name: str
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct VersionItem {
+    pub id: i64
+    pub version_no: i64
+    pub size: i64
+    pub checksum: str
+    pub created_at: i64
+    pub created_by_name: str
+    pub is_current: bool
+}
+
+@derive(std.Json)
+pub struct FolderOption {
+    pub id: i64
+    pub name: str
+    pub parent_id: Option<i64>
+    pub owner_name: str
+    pub is_owner: bool
+    pub role: str
+}
+
+@derive(Copy, sql.Row)
+struct RecentRow {
+    file_id: i64
+    accessed_at: i64
+}
+
+@derive(std.Json)
+pub struct SearchFilter {
+    pub q: str = ""
+    pub type_filter: str = "any"
+    pub owner_filter: str = "any"
+    pub modified: str = "any"
+    pub min_size: i64 = 0i64
+    pub max_size: i64 = -1i64
+    pub starred: str = "any"
+    pub trash: str = "exclude"
+}
+
+pub fn owner_name_of(owner_id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name FROM users WHERE id = $owner_id".scalar<str>()?
+}
+
+pub fn is_shared_file(file_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let share_count: i64 = sql"SELECT COUNT(*) AS n FROM shares WHERE file_id = $file_id".scalar<i64>()?
+    if share_count > 0i64 { return true }
+    let link_count: i64 = sql"SELECT COUNT(*) AS n FROM share_links WHERE file_id = $file_id AND revoked = 0".scalar<i64>()?
+    link_count > 0i64
+}
+
+pub fn file_item_for(ctx: AuthCtx, file: FileRow) -> FileItem needs { sql.Db } fails { sql.Error } {
+    let role_num: u8 = effective_role(ctx, file)?
+    let starred: bool = if ctx.user_id > 0i64 { is_starred(ctx.user_id, file.id)? } else { false }
+    let accessed: Option<i64> = if ctx.user_id > 0i64 {
+        sql"SELECT accessed_at FROM recents WHERE user_id = ${ctx.user_id} AND file_id = ${file.id}".scalar_opt<i64>()?
+    } else { Option.None }
+    let version_count: i64 = if file.kind == "file" {
+        sql"SELECT COUNT(*) AS n FROM file_versions WHERE file_id = ${file.id}".scalar<i64>()?
+    } else { 0i64 }
+    let preview_kind: str = if file.kind == "folder" { "folder" } else { kind_for_name(file.name) }
+    FileItem {
+        id: file.id,
+        name: file.name.clone(),
+        kind: file.kind.clone(),
+        mime: file.mime.clone(),
+        size: file.size_bytes,
+        owner_id: file.owner_id,
+        owner_name: owner_name_of(file.owner_id)?,
+        parent_id: file.parent_id,
+        starred,
+        shared: is_shared_file(file.id)?,
+        trashed: file.trashed_at is .Some(_),
+        trashed_at: file.trashed_at,
+        created_at: file.created_at,
+        updated_at: file.updated_at,
+        accessed_at: accessed,
+        role: role_name(role_num),
+        is_owner: ctx.user_id > 0i64 && file.owner_id == ctx.user_id,
+        preview_kind,
+        version_count,
+    }
+}
+
+pub fn crumbs_for(ctx: AuthCtx, file: FileRow) -> Vec<Crumb> needs { sql.Db } fails { sql.Error } {
+    let chain: Vec<FileRow> = []
+    // Walk ancestors up to the root, guarding against corrupt cycles.
+    let cur: Option<i64> = file.parent_id
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match cur {
+            .Some(pid) => match file_by_id(pid)? {
+                .Some(parent) => {
+                    cur = parent.parent_id
+                    chain.push(parent)
+                },
+                .None => break,
+            },
+            .None => break,
+        }
+        depth += 1u64
+    }
+    let out: Vec<Crumb> = []
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let row: FileRow = chain[i]
+        let role: u8 = effective_role(ctx, row)?
+        if role >= RANK_VIEWER {
+            out.push(Crumb { id: row.id, name: row.name.clone(), kind: row.kind.clone() })
+        }
+    }
+    if effective_role(ctx, file)? >= RANK_VIEWER {
+        out.push(Crumb { id: file.id, name: file.name.clone(), kind: file.kind.clone() })
+    }
+    out
+}
+
+// Listing
+
+pub fn list_my_root(ctx: AuthCtx) -> Vec<FileItem> needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    require_auth(ctx)?
+    let cache: AccessCache = load_access_cache(ctx)?
+    let rows: Vec<FileRow> = sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files WHERE owner_id = ${ctx.user_id} AND parent_id IS NULL AND trashed_at IS NULL ORDER BY name COLLATE NOCASE, id".query_as<FileRow>()?
+    let out: Vec<FileItem> = Vec.with_capacity(rows.len())
+    for row in rows {
+        out.push(file_item_from_cache(ctx, row, cache, RANK_OWNER))
+    }
+    out
+}
+
+pub fn list_children(ctx: AuthCtx, parent_id: i64) -> (FileRow, Vec<FileItem>) needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    let cache: AccessCache = load_access_cache(ctx)?
+    let parent: FileRow = match cache.files.get_view(parent_id) {
+        .Some(row) => row.to_owned(),
+        .None => fail err_not_found("Item not found"),
+    }
+    let parent_rank: u8 = effective_role_cached(ctx, parent, cache)
+    if parent_rank < RANK_VIEWER {
+        if ctx.user_id <= 0i64 {
+            if ctx.link_id <= 0i64 { fail err_auth("Sign in to continue") }
+            fail err_forbidden("This action is not allowed for this link")
+        }
+        fail err_forbidden("You do not have permission to perform this action")
+    }
+    if parent.kind != "folder" { fail err_bad("Item is not a folder") }
+    if trashed_effective_cached(parent, cache) { fail err_not_found("Folder is in trash") }
+    let rows: Vec<FileRow> = sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files WHERE parent_id = $parent_id AND trashed_at IS NULL ORDER BY name COLLATE NOCASE, id".query_as<FileRow>()?
+    let out: Vec<FileItem> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let rank: u8 = effective_role_cached(ctx, row, cache)
+        if rank >= RANK_VIEWER {
+            out.push(file_item_from_cache(ctx, row, cache, rank))
+        }
+    }
+    (parent, out)
+}
+
+pub fn list_shared_with_me(ctx: AuthCtx) -> Vec<FileItem> needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    require_auth(ctx)?
+    let cache: AccessCache = load_access_cache(ctx)?
+    let ids: Vec<StarRow> = sql"SELECT s.file_id AS file_id FROM shares s JOIN files f ON f.id = s.file_id WHERE s.user_id = ${ctx.user_id} ORDER BY f.updated_at DESC, f.id DESC".query_as<StarRow>()?
+    let out: Vec<FileItem> = []
+    for entry in ids {
+        let .Some(file) = cached_clone_file(cache, entry.file_id) else { continue }
+        if file.owner_id == ctx.user_id { continue }
+        if has_ancestor_share_cached(ctx.user_id, file, cache) { continue }
+        let rank: u8 = effective_role_cached(ctx, file, cache)
+        if rank >= RANK_VIEWER {
+            out.push(file_item_from_cache(ctx, file, cache, rank))
+        }
+    }
+    out
+}
+
+pub fn list_recent(ctx: AuthCtx) -> Vec<FileItem> needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    require_auth(ctx)?
+    let cache: AccessCache = load_access_cache(ctx)?
+    let recents: Vec<RecentRow> = sql"SELECT file_id, accessed_at FROM recents WHERE user_id = ${ctx.user_id} ORDER BY accessed_at DESC LIMIT 100".query_as<RecentRow>()?
+    let out: Vec<FileItem> = []
+    for entry in recents {
+        let .Some(file) = cached_clone_file(cache, entry.file_id) else { continue }
+        if file.kind != "file" { continue }
+        let rank: u8 = effective_role_cached(ctx, file, cache)
+        if rank >= RANK_VIEWER {
+            out.push(file_item_from_cache(ctx, file, cache, rank))
+        }
+    }
+    out
+}
+
+pub fn list_starred(ctx: AuthCtx) -> Vec<FileItem> needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    require_auth(ctx)?
+    let cache: AccessCache = load_access_cache(ctx)?
+    let ids: Vec<StarRow> = sql"SELECT file_id FROM stars WHERE user_id = ${ctx.user_id} ORDER BY created_at DESC".query_as<StarRow>()?
+    let out: Vec<FileItem> = []
+    for entry in ids {
+        let .Some(file) = cached_clone_file(cache, entry.file_id) else { continue }
+        let rank: u8 = effective_role_cached(ctx, file, cache)
+        if rank >= RANK_VIEWER {
+            out.push(file_item_from_cache(ctx, file, cache, rank))
+        }
+    }
+    out
+}
+
+pub fn list_trash(ctx: AuthCtx) -> Vec<FileItem> needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    require_auth(ctx)?
+    let cache: AccessCache = load_access_cache(ctx)?
+    let rows: Vec<FileRow> = sql"SELECT f.id, f.owner_id, f.parent_id, f.name, f.kind, f.mime, f.size_bytes, f.current_version_id, f.created_at, f.updated_at, f.trashed_at FROM files f WHERE f.owner_id = ${ctx.user_id} AND f.trashed_at IS NOT NULL AND (f.parent_id IS NULL OR NOT EXISTS (SELECT 1 FROM files p WHERE p.id = f.parent_id AND p.trashed_at IS NOT NULL)) ORDER BY f.trashed_at DESC, f.id DESC".query_as<FileRow>()?
+    let out: Vec<FileItem> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let rank: u8 = effective_role_cached(ctx, row, cache)
+        out.push(file_item_from_cache(ctx, row, cache, rank))
+    }
+    out
+}
+
+pub fn list_editable_folders(ctx: AuthCtx) -> Vec<FolderOption> needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    let cache: AccessCache = load_access_cache(ctx)?
+    let rows: Vec<FileRow> = sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files WHERE kind = 'folder' AND trashed_at IS NULL ORDER BY name COLLATE NOCASE, id".query_as<FileRow>()?
+    let raw: Vec<FolderOption> = Vec.with_capacity(rows.len())
+    for row in rows {
+        if trashed_effective_cached(row, cache) { continue }
+        let rank: u8 = effective_role_cached(ctx, row, cache)
+        if rank >= RANK_EDITOR {
+            raw.push(FolderOption {
+                id: row.id,
+                name: row.name.clone(),
+                parent_id: row.parent_id,
+                owner_name: cache.users.lookup(row.owner_id) ?? "",
+                is_owner: ctx.user_id > 0i64 && row.owner_id == ctx.user_id,
+                role: role_name(rank),
+            })
+        }
+    }
+    raw
+}
+
+// Creation and simple mutations
+
+pub fn create_folder(ctx: AuthCtx, raw_name: str, parent_id: Option<i64>) -> (FileRow, FileItem)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    let name: str = clean_name(raw_name)?
+    let now: i64 = now_ms()
+    let owner_id: i64 = ctx.user_id
+    match parent_id {
+        .Some(pid) => {
+            let parent: FileRow = accessible_file(ctx, pid, RANK_EDITOR)?
+            if parent.kind != "folder" { fail err_bad("Destination is not a folder") }
+            if trashed_effective(parent)? { fail err_not_found("Destination folder is in trash") }
+            if ctx.user_id <= 0i64 { owner_id = parent.owner_id }
+        },
+        .None => {
+            require_auth(ctx)?
+            if ctx.link_id > 0i64 { fail err_forbidden("A link cannot create items in My Drive") }
+        },
+    }
+    let id: i64 = sql"INSERT INTO files(owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at) VALUES($owner_id, $parent_id, $name, 'folder', 'inode/directory', 0, 0, $now, $now) RETURNING id".returning_one<IdRow>()?.id
+    let file: FileRow = get_file(id)?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(id), "folder_created", "Created folder ${name}")?
+    (file, file_item_for(ctx, file)?)
+}
+
+pub fn rename_item(ctx: AuthCtx, file_id: i64, raw_name: str) -> FileItem
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let file: FileRow = accessible_file(ctx, file_id, RANK_EDITOR)?
+    let name: str = clean_name(raw_name)?
+    if name == file.name { return file_item_for(ctx, file)? }
+    let old_name: str = file.name.clone()
+    let new_mime: str = if file.kind == "file" { mime_for_name(name) } else { "inode/directory" }
+    let now: i64 = now_ms()
+    let _ = sql"UPDATE files SET name = $name, mime = $new_mime, updated_at = $now WHERE id = $file_id".exec()?
+    let updated: FileRow = get_file(file_id)?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "renamed", "${old_name} → ${name}")?
+    file_item_for(ctx, updated)?
+}
+
+pub fn set_starred(ctx: AuthCtx, file_id: i64, starred: bool) -> FileItem
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    require_auth(ctx)?
+    let file: FileRow = accessible_file(ctx, file_id, RANK_VIEWER)?
+    if starred {
+        let now: i64 = now_ms()
+        let _ = sql"INSERT INTO stars(user_id, file_id, created_at) VALUES(${ctx.user_id}, $file_id, $now) ON CONFLICT(user_id, file_id) DO NOTHING".exec()?
+    } else {
+        let _ = sql"DELETE FROM stars WHERE user_id = ${ctx.user_id} AND file_id = $file_id".exec()?
+    }
+    file_item_for(ctx, file)?
+}
+
+pub fn touch_recent_for(ctx: AuthCtx, file_id: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if ctx.user_id > 0i64 {
+        touch_recent(ctx.user_id, file_id)?
+    }
+}
+
+// Move and copy
+
+pub fn move_item(ctx: AuthCtx, file_id: i64, dest: Option<i64>) -> FileItem
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let file: FileRow = accessible_file(ctx, file_id, RANK_EDITOR)?
+    if file.parent_id == dest { return file_item_for(ctx, file)? }
+    match dest {
+        .Some(pid) => {
+            if pid == file_id { fail err_bad("Cannot move an item into itself") }
+            let folder: FileRow = accessible_file(ctx, pid, RANK_EDITOR)?
+            if folder.kind != "folder" { fail err_bad("Destination is not a folder") }
+            if trashed_effective(folder)? { fail err_not_found("Destination folder is in trash") }
+            if is_within(folder, file_id)? { fail err_bad("Cannot move a folder into one of its own subfolders") }
+        },
+        .None => {
+            require_auth(ctx)?
+            if ctx.link_id > 0i64 && ctx.user_id <= 0i64 { fail err_forbidden("A link cannot move items out of the shared folder") }
+        },
+    }
+    let now: i64 = now_ms()
+    let _ = sql"UPDATE files SET parent_id = $dest, updated_at = $now WHERE id = $file_id".exec()?
+    let updated: FileRow = get_file(file_id)?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "moved", "Moved ${file.name}")?
+    file_item_for(ctx, updated)?
+}
+
+fn copy_display_name(original: str) -> str {
+    let raw: str = "Copy of ${original}"
+    if raw.len() <= MAX_NAME_BYTES { return raw }
+    let cut: u64 = raw.floor_char_boundary(MAX_NAME_BYTES)
+    raw[..cut].clone()
+}
+
+pub fn subtree_latest_bytes(file: FileRow) -> i64 needs { sql.Db } fails { sql.Error } {
+    if file.kind == "file" { return file.size_bytes }
+    let total: i64 = 0i64
+    let kids: Vec<FileRow> = sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files WHERE parent_id = ${file.id} AND trashed_at IS NULL".query_as<FileRow>()?
+    for kid in kids { total += subtree_latest_bytes(kid)? }
+    total
+}
+
+fn copy_tree(ctx: AuthCtx, src: FileRow, dest_parent: Option<i64>, owner_id: i64, display_name: str, top: bool) -> FileRow
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random }
+    fails { sql.Error, AppErr, std.sys.IoError, std.os.Errno }
+{
+    let now: i64 = now_ms()
+    if src.kind == "folder" {
+        let new_id: i64 = sql"INSERT INTO files(owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at) VALUES($owner_id, $dest_parent, $display_name, 'folder', 'inode/directory', 0, 0, $now, $now) RETURNING id".returning_one<IdRow>()?.id
+        let kids: Vec<FileRow> = sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files WHERE parent_id = ${src.id} AND trashed_at IS NULL ORDER BY name COLLATE NOCASE, id".query_as<FileRow>()?
+        for kid in kids {
+            if !trashed_effective(kid)? {
+                let _ = copy_tree(ctx, kid, Option.Some(new_id), owner_id, kid.name, false)?
+            }
+        }
+        if top {
+            let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(new_id), "copied", "Created a copy of ${src.name}")?
+        }
+        return get_file(new_id)?
+    }
+    let new_blob: str = random_hex(16u64)?
+    let mime: str = mime_for_name(display_name)
+    let .Some(version) = current_version(src)? else {
+        fail AppErr { status: 500u16, code: "missing_content", message: "Source item has no stored content" }
+    }
+    copy_blob(version.blob_id, new_blob)?
+    let new_id: i64 = sql"INSERT INTO files(owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at) VALUES($owner_id, $dest_parent, $display_name, 'file', $mime, ${src.size_bytes}, 0, $now, $now) RETURNING id".returning_one<IdRow>()?.id
+    let version_id: i64 = sql"INSERT INTO file_versions(file_id, version_no, blob_id, size_bytes, checksum, mime, created_at, created_by, created_by_name) VALUES($new_id, 1, $new_blob, ${src.size_bytes}, ${version.checksum}, $mime, $now, ${ctx.actor_user_id}, ${ctx.actor_name}) RETURNING id".returning_one<IdRow>()?.id
+    let _ = sql"UPDATE files SET current_version_id = $version_id WHERE id = $new_id".exec()?
+    if top {
+        let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(new_id), "copied", "Created a copy of ${src.name}")?
+    }
+    get_file(new_id)?
+}
+
+pub fn copy_item(ctx: AuthCtx, file_id: i64, dest: Option<i64>) -> FileItem
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random }
+    fails { sql.Error, AppErr, std.sys.IoError, std.os.Errno }
+{
+    require_auth(ctx)?
+    let src: FileRow = accessible_file(ctx, file_id, RANK_VIEWER)?
+    match dest {
+        .Some(pid) => {
+            let folder: FileRow = accessible_file(ctx, pid, RANK_EDITOR)?
+            if folder.kind != "folder" { fail err_bad("Destination is not a folder") }
+            if trashed_effective(folder)? { fail err_not_found("Destination folder is in trash") }
+        },
+        .None => {
+            if ctx.link_id > 0i64 { fail err_forbidden("A link cannot copy items into My Drive") }
+        },
+    }
+    let needed: i64 = subtree_latest_bytes(src)?
+    ensure_quota(ctx.user_id, needed)?
+    let new_name: str = copy_display_name(src.name)
+    let created: FileRow = copy_tree(ctx, src, dest, ctx.user_id, new_name, true)?
+    file_item_for(ctx, created)?
+}
+
+// Trash lifecycle
+
+pub fn trash_item(ctx: AuthCtx, file_id: i64) -> FileItem
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let file: FileRow = accessible_file(ctx, file_id, RANK_ADMIN)?
+    if file.trashed_at is .Some(_) { return file_item_for(ctx, file)? }
+    let now: i64 = now_ms()
+    let _ = sql"UPDATE files SET trashed_at = $now, updated_at = $now WHERE id = $file_id".exec()?
+    let updated: FileRow = get_file(file_id)?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "trashed", "Moved ${file.name} to trash")?
+    file_item_for(ctx, updated)?
+}
+
+/// Owners and folder owners (plus direct share administrators) may restore a trashed item.
+fn can_restore_item(ctx: AuthCtx, file: FileRow) -> bool needs { sql.Db } fails { sql.Error } {
+    if ctx.user_id <= 0i64 { return false }
+    if file.owner_id == ctx.user_id { return true }
+    let cur: Option<i64> = Option.Some(file.id)
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match cur {
+            .Some(id) => match file_by_id(id)? {
+                .Some(row) => {
+                    if row.owner_id == ctx.user_id { return true }
+                    let n: i64 = sql"SELECT COUNT(*) AS n FROM shares WHERE file_id = $id AND user_id = ${ctx.user_id} AND role = 'admin'".scalar<i64>()?
+                    if n > 0i64 { return true }
+                    cur = row.parent_id
+                },
+                .None => return false,
+            },
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+pub fn restore_item(ctx: AuthCtx, file_id: i64) -> FileItem
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    require_auth(ctx)?
+    let file: FileRow = get_file(file_id)?
+    if !can_restore_item(ctx, file)? { fail err_forbidden("Only the owner or a folder administrator can restore this item") }
+    if file.trashed_at is .None { fail err_bad("Item is not in trash") }
+    let now: i64 = now_ms()
+    let mut_new_parent: Option<i64> = file.parent_id
+    match file.parent_id {
+        .Some(pid) => match file_by_id(pid)? {
+            .Some(parent) => {
+                if parent.trashed_at is .Some(_) || trashed_effective(parent)? {
+                    mut_new_parent = Option.None
+                }
+            },
+            .None => mut_new_parent = Option.None,
+        },
+        .None => {},
+    }
+    let _ = sql"UPDATE files SET trashed_at = NULL, parent_id = $mut_new_parent, updated_at = $now WHERE id = $file_id".exec()?
+    let updated: FileRow = get_file(file_id)?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "restored", "Restored ${file.name} from trash")?
+    file_item_for(ctx, updated)?
+}
+
+fn collect_blob_ids(file: FileRow, mut out: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    let versions: Vec<VersionRow> = versions_of(file.id)?
+    for v in versions { out.push(v.blob_id.clone()) }
+    if file.kind == "folder" {
+        let kids: Vec<FileRow> = sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files WHERE parent_id = ${file.id}".query_as<FileRow>()?
+        for kid in kids { collect_blob_ids(kid, mut out)? }
+    }
+}
+
+fn purge_file(ctx: AuthCtx, file: FileRow) -> () needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let blobs: Vec<str> = []
+    collect_blob_ids(file, mut blobs)?
+    let _ = sql"DELETE FROM files WHERE id = ${file.id}".exec()?
+    for blob_id in blobs {
+        delete_blob(blob_id)?
+    }
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file.id), "deleted", "Permanently deleted ${file.name}")?
+}
+
+pub fn delete_permanently(ctx: AuthCtx, file_id: i64) -> () needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sql.Error, AppErr, std.sys.IoError } {
+    require_auth(ctx)?
+    let file: FileRow = get_file(file_id)?
+    require_owner(ctx, file)?
+    if !trashed_effective(file)? { fail err_bad("Move the item to trash before deleting it permanently") }
+    purge_file(ctx, file)?
+}
+
+pub fn empty_trash(ctx: AuthCtx) -> i64 needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sql.Error, AppErr, std.sys.IoError } {
+    require_auth(ctx)?
+    let rows: Vec<FileRow> = sql"SELECT f.id, f.owner_id, f.parent_id, f.name, f.kind, f.mime, f.size_bytes, f.current_version_id, f.created_at, f.updated_at, f.trashed_at FROM files f WHERE f.owner_id = ${ctx.user_id} AND f.trashed_at IS NOT NULL AND (f.parent_id IS NULL OR NOT EXISTS (SELECT 1 FROM files p WHERE p.id = f.parent_id AND p.trashed_at IS NOT NULL))".query_as<FileRow>()?
+    let count: i64 = 0i64
+    for row in rows {
+        purge_file(ctx, row)?
+        count += 1i64
+    }
+    count
+}
+
+// Versions and text editing
+
+pub fn list_versions(ctx: AuthCtx, file_id: i64) -> Vec<VersionItem> needs { sql.Db } fails { sql.Error, AppErr } {
+    let file: FileRow = accessible_file(ctx, file_id, RANK_VIEWER)?
+    if file.kind != "file" { fail err_bad("Folders do not have versions") }
+    let rows: Vec<VersionRow> = versions_of(file_id)?
+    let out: Vec<VersionItem> = Vec.with_capacity(rows.len())
+    for row in rows {
+        out.push(VersionItem {
+            id: row.id,
+            version_no: row.version_no,
+            size: row.size_bytes,
+            checksum: row.checksum.clone(),
+            created_at: row.created_at,
+            created_by_name: row.created_by_name.clone(),
+            is_current: row.id == file.current_version_id,
+        })
+    }
+    out
+}
+
+pub fn version_for_access(ctx: AuthCtx, file_id: i64, version_id: i64) -> (FileRow, VersionRow) needs { sql.Db } fails { sql.Error, AppErr } {
+    let file: FileRow = accessible_file(ctx, file_id, RANK_VIEWER)?
+    let .Some(version) = version_by_id(version_id)? else {
+        fail err_not_found("Version not found")
+    }
+    if version.file_id != file_id { fail err_not_found("Version not found") }
+    (file, version)
+}
+
+pub fn append_version(ctx: AuthCtx, file: FileRow, blob_id: str, size: i64, checksum: str, mime: str) -> (FileRow, VersionRow)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let now: i64 = now_ms()
+    let max_no: i64 = sql"SELECT COALESCE(MAX(version_no), 0) AS n FROM file_versions WHERE file_id = ${file.id}".scalar<i64>()?
+    let next_no: i64 = max_no + 1i64
+    let version_id: i64 = sql"INSERT INTO file_versions(file_id, version_no, blob_id, size_bytes, checksum, mime, created_at, created_by, created_by_name) VALUES(${file.id}, $next_no, $blob_id, $size, $checksum, $mime, $now, ${ctx.actor_user_id}, ${ctx.actor_name}) RETURNING id".returning_one<IdRow>()?.id
+    let _ = sql"UPDATE files SET current_version_id = $version_id, size_bytes = $size, mime = $mime, updated_at = $now WHERE id = ${file.id}".exec()?
+    let updated: FileRow = get_file(file.id)?
+    let .Some(version) = version_by_id(version_id)? else {
+        return (updated, VersionRow { id: version_id, file_id: updated.id, version_no: next_no, blob_id: blob_id.clone(), size_bytes: size, checksum: checksum.clone(), mime: mime.clone(), created_at: now, created_by: ctx.actor_user_id, created_by_name: ctx.actor_name.clone() })
+    }
+    (updated, version)
+}
+
+pub fn restore_version(ctx: AuthCtx, file_id: i64, version_id: i64) -> FileItem
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random }
+    fails { sql.Error, AppErr, std.sys.IoError, std.os.Errno }
+{
+    let file: FileRow = accessible_file(ctx, file_id, RANK_EDITOR)?
+    if file.kind != "file" { fail err_bad("Only files have versions") }
+    let .Some(old) = version_by_id(version_id)? else { fail err_not_found("Version not found") }
+    if old.file_id != file_id { fail err_not_found("Version not found") }
+    if old.id == file.current_version_id { return file_item_for(ctx, file)? }
+    ensure_quota(file.owner_id, old.size_bytes)?
+    let new_blob: str = random_hex(16u64)?
+    copy_blob(old.blob_id, new_blob)?
+    let mime: str = mime_for_name(file.name)
+    let (updated, new_version) = append_version(ctx, file, new_blob, old.size_bytes, old.checksum, mime)?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "version_restored", "Restored version ${old.version_no} as version ${new_version.version_no}")?
+    file_item_for(ctx, updated)?
+}
+
+pub fn append_text_version(ctx: AuthCtx, file_id: i64, content: str) -> (FileRow, VersionRow)
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random }
+    fails { sql.Error, AppErr, std.sys.IoError, std.os.Errno }
+{
+    let file: FileRow = accessible_file(ctx, file_id, RANK_EDITOR)?
+    if file.kind != "file" { fail err_bad("Only files can be edited") }
+    let bytes: [u8] = content
+    if bytes.len > MAX_TEXT_EDIT_BYTES { fail AppErr { status: 413u16, code: "too_large", message: "Text files edited in the browser are limited to 900 KB" } }
+    let size: i64 = bytes.len.to_i64()
+    ensure_quota(file.owner_id, size)?
+    let blob_id: str = random_hex(16u64)?
+    write_blob(blob_id, bytes)?
+    let checksum: str = sha256_hex(bytes)
+    let mime: str = mime_for_name(file.name)
+    let (updated, version) = append_version(ctx, file, blob_id, size, checksum, mime)?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "edited", "Saved version ${version.version_no}")?
+    (updated, version)
+}
+
+// Search
+
+fn mime_type_matches(file: FileRow, type_filter: str) -> bool {
+    if type_filter == "any" || type_filter.len() == 0u64 { return true }
+    if type_filter == "folder" { return file.kind == "folder" }
+    if file.kind != "file" { return false }
+    let pk: str = kind_for_name(file.name)
+    if type_filter == "file" { return true }
+    if type_filter == "document" { return pk == "document" || pk == "text" }
+    pk == type_filter
+}
+
+fn modified_matches(updated_at: i64, now: i64, modified: str) -> bool {
+    if modified == "any" || modified.len() == 0u64 { return true }
+    let age: i64 = now - updated_at
+    if modified == "today" { return age <= 86_400_000i64 }
+    if modified == "7d" { return age <= 604_800_000i64 }
+    if modified == "30d" { return age <= 2_592_000_000i64 }
+    if modified == "year" { return age <= 31_536_000_000i64 }
+    true
+}
+
+pub fn search_files(ctx: AuthCtx, filter: SearchFilter) -> Vec<FileItem>
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    let now: i64 = now_ms()
+    let cache: AccessCache = load_access_cache(ctx)?
+    let tokens: Vec<str> = filter.q.trim().lower().split(" ")
+    let has_query: bool = filter.q.trim().len() > 0u64
+    let rows: Vec<FileRow> = sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files ORDER BY updated_at DESC, id DESC".query_as<FileRow>()?
+    let out: Vec<FileItem> = Vec.with_capacity(rows.len())
+    for file in rows {
+        let rank: u8 = effective_role_cached(ctx, file, cache)
+        if rank < RANK_VIEWER { continue }
+        let trashed: bool = trashed_effective_cached(file, cache)
+        if filter.trash == "only" {
+            if !(file.owner_id == ctx.user_id && trashed) { continue }
+        } else if filter.trash == "include" {
+            if trashed && file.owner_id != ctx.user_id { continue }
+        } else {
+            if trashed { continue }
+        }
+        if filter.type_filter != "any" && filter.type_filter.len() > 0u64 {
+            if !mime_type_matches(file, filter.type_filter) { continue }
+        }
+        if filter.owner_filter == "me" && file.owner_id != ctx.user_id { continue }
+        if filter.owner_filter == "others" && file.owner_id == ctx.user_id { continue }
+        if (filter.min_size > 0i64 && file.size_bytes < filter.min_size) || (filter.max_size >= 0i64 && file.size_bytes > filter.max_size) { continue }
+        if !modified_matches(file.updated_at, now, filter.modified) { continue }
+        let starred: bool = cache.starred.contains(file.id)
+        if filter.starred == "yes" && !starred { continue }
+        if filter.starred == "no" && starred { continue }
+        if has_query {
+            let lname: str = file.name.lower()
+            let all: bool = true
+            for tok in tokens {
+                if tok.len() > 0u64 && !lname.contains(tok) { all = false }
+            }
+            if !all { continue }
+        }
+        out.push(file_item_from_cache(ctx, file, cache, rank))
+    }
+    out
+}

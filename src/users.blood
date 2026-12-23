@@ -1,0 +1,318 @@
+/// User administration, account self-service and activity feeds.
+namespace bdrive
+
+@derive(std.Json)
+pub struct UserItem {
+    pub id: i64
+    pub email: str
+    pub name: str
+    pub role: str
+    pub quota_bytes: i64
+    pub used_bytes: i64
+    pub disabled: bool
+    pub created_at: i64
+    pub updated_at: i64
+    pub last_login_at: Option<i64>
+}
+
+@derive(std.Json, sql.Row)
+pub struct DirectoryUser {
+    pub id: i64
+    pub name: str
+    pub email: str
+}
+
+@derive(std.Json)
+pub struct ActivityItem {
+    pub id: i64
+    pub file_id: Option<i64>
+    pub actor_name: str
+    pub action: str
+    pub detail: str
+    pub created_at: i64
+}
+
+@derive(std.Json)
+pub struct AdminOverview {
+    pub users: i64
+    pub files: i64
+    pub folders: i64
+    pub storage_used: i64
+    pub trashed_files: i64
+    pub active_links: i64
+    pub recent_activity: Vec<ActivityItem>
+}
+
+@derive(sql.Row)
+struct BlobIdRow {
+    blob_id: str
+}
+
+@derive(sql.Row)
+struct ArchiveIdRow {
+    id: str
+}
+
+@derive(Copy, sql.Row)
+struct OwnerUsageRow {
+    owner_id: i64
+    used: i64
+}
+
+fn user_item_from(user: UserRow) -> UserItem needs { sql.Db } fails { sql.Error } {
+    UserItem {
+        id: user.id,
+        email: user.email.clone(),
+        name: user.name.clone(),
+        role: user.role.clone(),
+        quota_bytes: user.quota_bytes,
+        used_bytes: quota_used(user.id)?,
+        disabled: user.disabled,
+        created_at: user.created_at,
+        updated_at: user.updated_at,
+        last_login_at: user.last_login_at,
+    }
+}
+
+pub fn current_user_item(ctx: AuthCtx) -> UserItem needs { sql.Db } fails { sql.Error, AppErr } {
+    require_auth(ctx)?
+    let user: UserRow = get_user_row(ctx.user_id)?
+    user_item_from(user)?
+}
+
+fn get_user_row(user_id: i64) -> UserRow needs { sql.Db } fails { sql.Error, AppErr } {
+    match user_by_id(user_id)? {
+        .Some(u) => u,
+        .None => fail err_not_found("User not found"),
+    }
+}
+
+fn enabled_admin_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND disabled = 0".scalar<i64>()?
+}
+
+fn valid_account_role(role: str) -> bool {
+    role == "user" || role == "admin"
+}
+
+pub fn directory_users(ctx: AuthCtx) -> Vec<DirectoryUser> needs { sql.Db } fails { sql.Error, AppErr } {
+    require_auth(ctx)?
+    let rows: Vec<DirectoryUser> = sql"SELECT id, name, email FROM users WHERE disabled = 0 ORDER BY name COLLATE NOCASE".query_as<DirectoryUser>()?
+    rows
+}
+
+// Admin user management
+
+fn user_item_with_usage(user: UserRow, used_bytes: i64) -> UserItem {
+    UserItem {
+        id: user.id,
+        email: user.email.clone(),
+        name: user.name.clone(),
+        role: user.role.clone(),
+        quota_bytes: user.quota_bytes,
+        used_bytes,
+        disabled: user.disabled,
+        created_at: user.created_at,
+        updated_at: user.updated_at,
+        last_login_at: user.last_login_at,
+    }
+}
+
+pub fn admin_list_users(ctx: AuthCtx) -> Vec<UserItem> needs { sql.Db } fails { sql.Error, AppErr } {
+    require_admin(ctx)?
+    let rows: Vec<UserRow> = sql"SELECT id, email, name, password_hash, role, quota_bytes, disabled, created_at, updated_at, last_login_at FROM users ORDER BY created_at, id".query_as<UserRow>()?
+    let usage_rows: Vec<OwnerUsageRow> = sql"SELECT f.owner_id AS owner_id, COALESCE(SUM(v.size_bytes), 0) AS used FROM files f LEFT JOIN file_versions v ON v.file_id = f.id GROUP BY f.owner_id".query_as<OwnerUsageRow>()?
+    let usage: Map<i64, i64> = Map.with_capacity<i64, i64>(usage_rows.len())
+    for row in usage_rows { usage.insert(row.owner_id, row.used) }
+    let out: Vec<UserItem> = Vec.with_capacity(rows.len())
+    for row in rows { out.push(user_item_with_usage(row, usage.lookup(row.id) ?? 0i64)) }
+    out
+}
+
+pub fn admin_create_user(ctx: AuthCtx, raw_name: str, raw_email: str, password: str, role: str, quota_bytes: i64) -> UserItem
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, AppErr, std.os.Errno }
+{
+    require_admin(ctx)?
+    let name: str = raw_name.trim().clone()
+    if name.len() == 0u64 || name.len() > 100u64 { fail err_bad("Name must be between 1 and 100 characters") }
+    let email: str = valid_email(raw_email)?
+    let account_role: str = if role.len() == 0u64 { "user" } else { role.clone() }
+    if !valid_account_role(account_role) { fail err_bad("Role must be user or admin") }
+    validate_password(password)?
+    let quota: i64 = if quota_bytes == 0i64 { DEFAULT_QUOTA_BYTES } else { quota_bytes }
+    if quota < 0i64 || quota > 1_000_000_000_000_000i64 { fail err_bad("Quota is out of range") }
+    if user_by_email(email)? is .Some(_) { fail err_conflict("email_taken", "A user with that email already exists") }
+    let hash: str = hash_password(password)?
+    let now: i64 = now_ms()
+    let id: i64 = sql"INSERT INTO users(email, name, password_hash, role, quota_bytes, disabled, created_at, updated_at) VALUES($email, $name, $hash, $account_role, $quota, 0, $now, $now) RETURNING id".returning_one<IdRow>()?.id
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.None, "user_created", "Created user ${email}")?
+    user_item_from(get_user_row(id)?)?
+}
+
+pub fn admin_update_user(
+    ctx: AuthCtx,
+    user_id: i64,
+    name_opt: Option<str>,
+    role_opt: Option<str>,
+    quota_opt: Option<i64>,
+    disabled_opt: Option<bool>,
+    new_password_opt: Option<str>,
+) -> UserItem
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, AppErr, std.os.Errno }
+{
+    require_admin(ctx)?
+    let target: UserRow = get_user_row(user_id)?
+    let target_email: str = "${target.email}"
+    let target_role: str = "${target.role}"
+    let target_disabled: bool = target.disabled
+    let next_name: str = "${target.name}"
+    let next_role: str = "${target.role}"
+    let next_quota: i64 = target.quota_bytes
+    let next_disabled: bool = target.disabled
+    let next_hash: str = "${target.password_hash}"
+    if name_opt is .Some(n) {
+        let trimmed: str = n.trim().clone()
+        if trimmed.len() == 0u64 || trimmed.len() > 100u64 { fail err_bad("Name must be between 1 and 100 characters") }
+        next_name = trimmed
+    }
+    if role_opt is .Some(r) {
+        if !valid_account_role(r) { fail err_bad("Role must be user or admin") }
+        next_role = r
+    }
+    if quota_opt is .Some(q) {
+        if q < 1_048_576i64 || q > 1_000_000_000_000_000i64 { fail err_bad("Quota must be at least 1 MB") }
+        next_quota = q
+    }
+    if disabled_opt is .Some(d) { next_disabled = d }
+    if user_id == ctx.user_id && next_disabled { fail err_bad("You cannot disable your own account") }
+    let removing_admin: bool = target_role == "admin" && !target_disabled && (next_role != "admin" || next_disabled)
+    if removing_admin && enabled_admin_count()? <= 1i64 {
+        fail err_bad("At least one enabled administrator is required")
+    }
+    let password_changed: bool = new_password_opt is .Some(_)
+    if new_password_opt is .Some(pw) {
+        validate_password(pw)?
+        next_hash = hash_password(pw)?
+    }
+    let now: i64 = now_ms()
+    let _ = sql"UPDATE users SET name = $next_name, role = $next_role, quota_bytes = $next_quota, disabled = $next_disabled, password_hash = $next_hash, updated_at = $now WHERE id = $user_id".exec()?
+    if password_changed || (next_disabled && !target_disabled) {
+        delete_user_sessions(user_id)?
+    }
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.None, "user_updated", "Updated account ${target_email}")?
+    user_item_from(get_user_row(user_id)?)?
+}
+
+pub fn admin_delete_user(ctx: AuthCtx, user_id: i64) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError }
+{
+    require_admin(ctx)?
+    if user_id == ctx.user_id { fail err_bad("You cannot delete your own account") }
+    let target: UserRow = get_user_row(user_id)?
+    if target.role == "admin" && !target.disabled && enabled_admin_count()? <= 1i64 {
+        fail err_bad("At least one enabled administrator is required")
+    }
+    let blobs: Vec<BlobIdRow> = sql"SELECT v.blob_id AS blob_id FROM file_versions v JOIN files f ON f.id = v.file_id WHERE f.owner_id = $user_id".query_as<BlobIdRow>()?
+    let uploads: Vec<BlobIdRow> = sql"SELECT blob_id FROM upload_sessions WHERE owner_id = $user_id".query_as<BlobIdRow>()?
+    let archives: Vec<ArchiveIdRow> = sql"SELECT id FROM archives WHERE user_id = $user_id".query_as<ArchiveIdRow>()?
+    let _ = sql"DELETE FROM archives WHERE user_id = $user_id".exec()?
+    let _ = sql"DELETE FROM upload_sessions WHERE owner_id = $user_id".exec()?
+    let _ = sql"DELETE FROM users WHERE id = $user_id".exec()?
+    for row in blobs { delete_blob(row.blob_id)? }
+    for row in uploads { delete_blob(row.blob_id)? }
+    for row in archives {
+        let path: str = archive_path(row.id)
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+        }
+    }
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.None, "user_deleted", "Deleted user ${target.email}")?
+}
+
+// Self service
+
+/// Updates the signed-in user's profile. When a new password is accepted, all sessions for the
+/// account are revoked and the caller must issue a fresh session.
+pub fn update_me(ctx: AuthCtx, name_opt: Option<str>, current_password: str, new_password_opt: Option<str>) -> (UserItem, bool)
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, AppErr, std.os.Errno }
+{
+    require_auth(ctx)?
+    let user: UserRow = get_user_row(ctx.user_id)?
+    let next_name: str = user.name.clone()
+    if name_opt is .Some(n) {
+        let trimmed: str = n.trim().clone()
+        if trimmed.len() == 0u64 || trimmed.len() > 100u64 { fail err_bad("Name must be between 1 and 100 characters") }
+        next_name = trimmed
+    }
+    let changed_password: bool = new_password_opt is .Some(_)
+    let next_hash: str = user.password_hash.clone()
+    if new_password_opt is .Some(pw) {
+        if current_password.len() == 0u64 || !verify_password(current_password, user.password_hash) {
+            fail err_bad("Current password is incorrect")
+        }
+        validate_password(pw)?
+        next_hash = hash_password(pw)?
+    }
+    let now: i64 = now_ms()
+    let _ = sql"UPDATE users SET name = $next_name, password_hash = $next_hash, updated_at = $now WHERE id = ${user.id}".exec()?
+    if changed_password { delete_user_sessions(user.id)? }
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.None, if changed_password { "password_changed" } else { "profile_updated" }, "Updated account settings")?
+    (user_item_from(get_user_row(user.id)?)?, changed_password)
+}
+
+// Activity
+
+fn activity_item(row: ActivityRow) -> ActivityItem {
+    ActivityItem { id: row.id, file_id: row.file_id, actor_name: row.actor_name.clone(), action: row.action.clone(), detail: row.detail.clone(), created_at: row.created_at }
+}
+
+pub fn file_activity(ctx: AuthCtx, file_id: i64, limit: i64) -> Vec<ActivityItem> needs { sql.Db } fails { sql.Error, AppErr } {
+    let _file: FileRow = accessible_file(ctx, file_id, RANK_VIEWER)?
+    let rows: Vec<ActivityRow> = activity_for_file(file_id, limit)?
+    let out: Vec<ActivityItem> = Vec.with_capacity(rows.len())
+    for row in rows { out.push(activity_item(row)) }
+    out
+}
+
+pub fn recent_activity(ctx: AuthCtx, limit: i64) -> Vec<ActivityItem> needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    let cap: i64 = if limit <= 0i64 || limit > 200i64 { 100i64 } else { limit }
+    let cache: AccessCache = load_access_cache(ctx)?
+    let rows: Vec<ActivityRow> = sql"SELECT id, file_id, actor_user_id, actor_name, action, detail, created_at FROM activities ORDER BY created_at DESC, id DESC LIMIT 500".query_as<ActivityRow>()?
+    let out: Vec<ActivityItem> = []
+    for row in rows {
+        if out.len().to_i64() >= cap { break }
+        let allowed: bool = if ctx.user_id > 0i64 && row.actor_user_id is .Some(uid) && uid == ctx.user_id {
+            true
+        } else if row.file_id is .Some(fid) {
+            match cache.files.get_view(fid) {
+                .Some(file) => effective_role_cached(ctx, file.clone(), cache) >= RANK_VIEWER,
+                .None => false,
+            }
+        } else {
+            is_admin(ctx)
+        }
+        if allowed {
+            out.push(activity_item(row))
+        }
+    }
+    out
+}
+
+pub fn admin_overview(ctx: AuthCtx) -> AdminOverview needs { sql.Db } fails { sql.Error, AppErr } {
+    require_admin(ctx)?
+    let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
+    let files: i64 = sql"SELECT COUNT(*) AS n FROM files WHERE kind = 'file'".scalar<i64>()?
+    let folders: i64 = sql"SELECT COUNT(*) AS n FROM files WHERE kind = 'folder'".scalar<i64>()?
+    let storage: i64 = sql"SELECT COALESCE(SUM(size_bytes), 0) AS n FROM file_versions".scalar<i64>()?
+    let trashed: i64 = sql"SELECT COUNT(*) AS n FROM files WHERE trashed_at IS NOT NULL".scalar<i64>()?
+    let links: i64 = sql"SELECT COUNT(*) AS n FROM share_links WHERE revoked = 0".scalar<i64>()?
+    let rows: Vec<ActivityRow> = sql"SELECT id, file_id, actor_user_id, actor_name, action, detail, created_at FROM activities ORDER BY created_at DESC, id DESC LIMIT 30".query_as<ActivityRow>()?
+    let activity: Vec<ActivityItem> = Vec.with_capacity(rows.len())
+    for row in rows { activity.push(activity_item(row)) }
+    AdminOverview { users, files, folders, storage_used: storage, trashed_files: trashed, active_links: links, recent_activity: activity }
+}

@@ -1,0 +1,282 @@
+/// Cache de acceso por request: carga archivos, usuarios, shares, estrellas, recientes y
+/// contadores en pocas consultas para evitar el patron N+1 en listados y busquedas.
+namespace bdrive
+
+@derive(sql.Row)
+struct UserShareRankRow {
+    file_id: i64
+    rank_role: str
+}
+
+@derive(sql.Row)
+struct VersionCountRow {
+    file_id: i64
+    n: i64
+}
+
+@derive(Copy, sql.Row)
+struct RecentAccessRow {
+    file_id: i64
+    accessed_at: i64
+}
+
+pub struct AccessCache {
+    files: Map<i64, FileRow>,
+    users: Map<i64, str>,
+    share_ranks: Map<i64, u8>,
+    starred: Set<i64>,
+    recents: Map<i64, i64>,
+    version_counts: Map<i64, i64>,
+    shared_items: Set<i64>,
+}
+
+/// Carga un snapshot consistente de metadatos para resolver ACL y armar FileItem en memoria.
+pub fn load_access_cache(ctx: AuthCtx) -> AccessCache needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let files: Map<i64, FileRow> = Map.new<i64, FileRow>()
+    let file_rows: Vec<FileRow> = sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files".query_as<FileRow>()?
+    for row in move file_rows {
+        files.insert(row.id, row)
+    }
+    let users: Map<i64, str> = Map.new<i64, str>()
+    let user_rows: Vec<DirectoryUser> = sql"SELECT id, name, email FROM users".query_as<DirectoryUser>()?
+    for row in move user_rows {
+        let id: i64 = row.id
+        let name: str = row.name
+        let _ = row.email
+        users.insert(id, name)
+    }
+    let share_ranks: Map<i64, u8> = Map.new<i64, u8>()
+    let starred: Set<i64> = Set.new<i64>()
+    let recents: Map<i64, i64> = Map.new<i64, i64>()
+    if ctx.user_id > 0i64 {
+        let rank_rows: Vec<UserShareRankRow> = sql"SELECT file_id, role AS rank_role FROM shares WHERE user_id = ${ctx.user_id}".query_as<UserShareRankRow>()?
+        for row in rank_rows {
+            share_ranks.insert(row.file_id, role_rank(row.rank_role))
+        }
+        let star_rows: Vec<StarRow> = sql"SELECT file_id FROM stars WHERE user_id = ${ctx.user_id}".query_as<StarRow>()?
+        for row in star_rows {
+            let _ = starred.insert(row.file_id)
+        }
+        let recent_rows: Vec<RecentAccessRow> = sql"SELECT file_id, accessed_at FROM recents WHERE user_id = ${ctx.user_id}".query_as<RecentAccessRow>()?
+        for row in recent_rows {
+            recents.insert(row.file_id, row.accessed_at)
+        }
+    }
+    let version_counts: Map<i64, i64> = Map.new<i64, i64>()
+    let count_rows: Vec<VersionCountRow> = sql"SELECT file_id, COUNT(*) AS n FROM file_versions GROUP BY file_id".query_as<VersionCountRow>()?
+    for row in count_rows {
+        version_counts.insert(row.file_id, row.n)
+    }
+    let shared_items: Set<i64> = Set.new<i64>()
+    let share_files: Vec<StarRow> = sql"SELECT DISTINCT file_id FROM shares".query_as<StarRow>()?
+    for row in share_files {
+        let _ = shared_items.insert(row.file_id)
+    }
+    let now: i64 = now_ms()
+    let link_files: Vec<StarRow> = sql"SELECT file_id FROM share_links WHERE revoked = 0 AND (expires_at IS NULL OR expires_at > $now)".query_as<StarRow>()?
+    for row in link_files {
+        let _ = shared_items.insert(row.file_id)
+    }
+    AccessCache { files, users, share_ranks, starred, recents, version_counts, shared_items }
+}
+
+fn cached_trashed(file: FileRow, cache: AccessCache) -> bool {
+    if file.trashed_at is .Some(_) { return true }
+    let cur: Option<i64> = file.parent_id
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match cur {
+            .Some(id) => match cache.files.get_view(id) {
+                .Some(parent) => {
+                    if parent.trashed_at is .Some(_) { return true }
+                    cur = parent.parent_id
+                },
+                .None => return false,
+            },
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+fn cached_within(file: FileRow, ancestor_id: i64, cache: AccessCache) -> bool {
+    let cur: Option<i64> = Option.Some(file.id)
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match cur {
+            .Some(id) => {
+                if id == ancestor_id { return true }
+                match cache.files.get_view(id) {
+                    .Some(row) => cur = row.parent_id,
+                    .None => return false,
+                }
+            },
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+/// Equivalente en memoria de effective_role; no ejecuta consultas SQL.
+pub fn effective_role_cached(ctx: AuthCtx, file: FileRow, cache: AccessCache) -> u8 {
+    let best: u8 = RANK_NONE
+    if ctx.user_id > 0i64 {
+        if file.owner_id == ctx.user_id {
+            best = RANK_OWNER
+        } else {
+            let cur: Option<i64> = file.parent_id
+            let depth: u64 = 0u64
+            while depth < 256u64 {
+                match cur {
+                    .Some(pid) => match cache.files.get_view(pid) {
+                        .Some(parent) => {
+                            if parent.owner_id == ctx.user_id && parent.trashed_at is .None {
+                                if best < RANK_ADMIN { best = RANK_ADMIN }
+                                break
+                            }
+                            cur = parent.parent_id
+                        },
+                        .None => break,
+                    },
+                    .None => break,
+                }
+                depth += 1u64
+            }
+            let cur_id: Option<i64> = Option.Some(file.id)
+            let hops: u64 = 0u64
+            while hops < 256u64 {
+                match cur_id {
+                    .Some(id) => {
+                        let r: u8 = cache.share_ranks.lookup(id) ?? RANK_NONE
+                        if r > best { best = r }
+                        match cache.files.get_view(id) {
+                            .Some(row) => {
+                                if row.parent_id is .None { break }
+                                cur_id = row.parent_id
+                            },
+                            .None => break,
+                        }
+                    },
+                    .None => break,
+                }
+                hops += 1u64
+            }
+        }
+    }
+    if ctx.link_id > 0i64 && ctx.link_file_id > 0i64 {
+        let link_rank: u8 = role_rank(ctx.link_role)
+        if link_rank > best && cached_within(file, ctx.link_file_id, cache) {
+            best = link_rank
+        }
+    }
+    if best == RANK_NONE { return RANK_NONE }
+    if file.owner_id != ctx.user_id && cached_trashed(file, cache) {
+        return RANK_NONE
+    }
+    best
+}
+
+pub fn trashed_effective_cached(file: FileRow, cache: AccessCache) -> bool {
+    cached_trashed(file, cache)
+}
+
+pub fn is_within_cached(file: FileRow, ancestor_id: i64, cache: AccessCache) -> bool {
+    cached_within(file, ancestor_id, cache)
+}
+
+pub fn has_ancestor_share_cached(user_id: i64, file: FileRow, cache: AccessCache) -> bool {
+    let _ = user_id
+    let cur: Option<i64> = file.parent_id
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match cur {
+            .Some(pid) => {
+                if cache.share_ranks.contains(pid) { return true }
+                match cache.files.get_view(pid) {
+                    .Some(parent) => cur = parent.parent_id,
+                    .None => return false,
+                }
+            },
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+pub fn file_item_from_cache(ctx: AuthCtx, file: FileRow, cache: AccessCache, role_num: u8) -> FileItem {
+    let starred: bool = cache.starred.contains(file.id)
+    let accessed: Option<i64> = cache.recents.get_cloned(file.id)
+    let version_count: i64 = if file.kind == "file" { cache.version_counts.lookup(file.id) ?? 0i64 } else { 0i64 }
+    let preview_kind: str = if file.kind == "folder" { "folder" } else { kind_for_name(file.name) }
+    let owner_name: str = cache.users.lookup(file.owner_id) ?? ""
+    FileItem {
+        id: file.id,
+        name: file.name.clone(),
+        kind: file.kind.clone(),
+        mime: file.mime.clone(),
+        size: file.size_bytes,
+        owner_id: file.owner_id,
+        owner_name,
+        parent_id: file.parent_id,
+        starred,
+        shared: cache.shared_items.contains(file.id),
+        trashed: file.trashed_at is .Some(_),
+        trashed_at: file.trashed_at,
+        created_at: file.created_at,
+        updated_at: file.updated_at,
+        accessed_at: accessed,
+        role: role_name(role_num),
+        is_owner: ctx.user_id > 0i64 && file.owner_id == ctx.user_id,
+        preview_kind,
+        version_count,
+    }
+}
+
+pub fn file_item_cached(ctx: AuthCtx, file: FileRow, cache: AccessCache) -> FileItem {
+    let role_num: u8 = effective_role_cached(ctx, file, cache)
+    file_item_from_cache(ctx, file, cache, role_num)
+}
+
+pub fn crumbs_cached(ctx: AuthCtx, file: FileRow, cache: AccessCache) -> Vec<Crumb> {
+    let chain: Vec<i64> = []
+    let cur: Option<i64> = file.parent_id
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match cur {
+            .Some(pid) => match cache.files.get_view(pid) {
+                .Some(parent) => {
+                    chain.push(pid)
+                    cur = parent.parent_id
+                },
+                .None => break,
+            },
+            .None => break,
+        }
+        depth += 1u64
+    }
+    let out: Vec<Crumb> = []
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let rid: i64 = chain[i]
+        if cache.files.get_view(rid) is .Some(row) {
+            if effective_role_cached(ctx, row.clone(), cache) >= RANK_VIEWER {
+                out.push(Crumb { id: row.id, name: row.name.clone(), kind: row.kind.clone() })
+            }
+        }
+    }
+    if effective_role_cached(ctx, file, cache) >= RANK_VIEWER {
+        out.push(Crumb { id: file.id, name: file.name.clone(), kind: file.kind.clone() })
+    }
+    out
+}
+
+pub fn cached_clone_file(cache: AccessCache, id: i64) -> Option<FileRow> {
+    match cache.files.get_view(id) {
+        .Some(row) => Option.Some(row.to_owned()),
+        .None => Option.None,
+    }
+}

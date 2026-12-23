@@ -1,0 +1,257 @@
+/// User-to-user sharing, public/restricted links and the public link browsing surface.
+namespace bdrive
+
+@derive(std.Json)
+pub struct UserShareItem {
+    pub id: i64
+    pub user_id: i64
+    pub name: str
+    pub email: str
+    pub role: str
+    pub created_at: i64
+}
+
+@derive(std.Json)
+pub struct LinkItem {
+    pub token: str
+    pub access: str
+    pub role: str
+    pub expires_at: Option<i64>
+    pub created_at: i64
+}
+
+@derive(std.Json)
+pub struct SharingInfo {
+    pub file_id: i64
+    pub owner_id: i64
+    pub owner_name: str
+    pub owner_email: str
+    pub role: str
+    pub can_manage: bool
+    pub shares: Vec<UserShareItem>
+    pub link: Option<LinkItem>
+}
+
+@derive(std.Json)
+pub struct PublicLinkResponse {
+    pub requires_auth: bool
+    pub signed_in: bool
+    pub access: str
+    pub role: str
+    pub expires_at: Option<i64>
+    pub root: Option<FileItem>
+    pub items: Vec<FileItem>
+    pub breadcrumbs: Vec<Crumb>
+    pub parent_id: Option<i64>
+}
+
+fn link_row_for_file(file_id: i64) -> Option<ShareLinkRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, file_id, token, access_mode, role, expires_at, created_by, created_at, revoked FROM share_links WHERE file_id = $file_id".query_opt<ShareLinkRow>()?
+}
+
+fn link_item_from(row: ShareLinkRow) -> Option<LinkItem> {
+    if row.revoked { return .None }
+    .Some(LinkItem {
+        token: row.token.clone(),
+        access: row.access_mode.clone(),
+        role: row.role.clone(),
+        expires_at: row.expires_at,
+        created_at: row.created_at,
+    })
+}
+
+pub fn sharing_info(ctx: AuthCtx, file_id: i64) -> SharingInfo needs { sql.Db } fails { sql.Error, AppErr } {
+    let file: FileRow = accessible_file(ctx, file_id, RANK_VIEWER)?
+    let rank: u8 = effective_role(ctx, file)?
+    let can_manage: bool = rank >= RANK_ADMIN && ctx.user_id > 0i64
+    let owner_name: str = owner_name_of(file.owner_id)?
+    let owner_email: str = sql"SELECT email FROM users WHERE id = ${file.owner_id}".scalar<str>() ?? ""
+    let shares: Vec<UserShareItem> = []
+    if can_manage {
+        let rows: Vec<ShareUserRow> = sql"SELECT s.id, s.file_id, s.user_id, s.role, s.created_by, s.created_at, u.name AS user_name, u.email AS user_email FROM shares s JOIN users u ON u.id = s.user_id WHERE s.file_id = $file_id ORDER BY s.created_at, s.id".query_as<ShareUserRow>()?
+        for row in rows {
+            shares.push(UserShareItem { id: row.id, user_id: row.user_id, name: row.user_name.clone(), email: row.user_email.clone(), role: row.role.clone(), created_at: row.created_at })
+        }
+    }
+    let link: Option<LinkItem> = if can_manage {
+        match link_row_for_file(file_id)? {
+            .Some(row) => link_item_from(row),
+            .None => Option.None,
+        }
+    } else { Option.None }
+    SharingInfo {
+        file_id,
+        owner_id: file.owner_id,
+        owner_name,
+        owner_email,
+        role: role_name(rank),
+        can_manage,
+        shares,
+        link,
+    }
+}
+
+pub fn add_user_share(ctx: AuthCtx, file_id: i64, raw_email: str, role: str) -> SharingInfo
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    require_auth(ctx)?
+    let file: FileRow = accessible_file(ctx, file_id, RANK_ADMIN)?
+    if !valid_role(role) { fail err_bad("Role must be viewer, editor or admin") }
+    let email: str = valid_email(raw_email)?
+    let .Some(target) = user_by_email(email)? else {
+        fail err_not_found("No BDrive user exists with that email address")
+    }
+    if target.disabled { fail err_bad("That user account is disabled") }
+    if target.id == file.owner_id { fail err_bad("The owner already has full access") }
+    let now: i64 = now_ms()
+    let .Some(existing) = sql"SELECT id, file_id, user_id, role, created_by, created_at FROM shares WHERE file_id = $file_id AND user_id = ${target.id}".query_opt<ShareRow>()? else {
+        let _ = sql"INSERT INTO shares(file_id, user_id, role, created_by, created_at) VALUES($file_id, ${target.id}, $role, ${ctx.user_id}, $now)".exec()?
+        let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "share_added", "Shared with ${email} as ${role}")?
+        return sharing_info(ctx, file_id)?
+    }
+    if existing.role == role { return sharing_info(ctx, file_id)? }
+    let _ = sql"UPDATE shares SET role = $role WHERE id = ${existing.id}".exec()?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "share_updated", "Changed ${email} to ${role}")?
+    sharing_info(ctx, file_id)?
+}
+
+pub fn update_share(ctx: AuthCtx, share_id: i64, role: str) -> SharingInfo
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    require_auth(ctx)?
+    let .Some(share) = sql"SELECT id, file_id, user_id, role, created_by, created_at FROM shares WHERE id = $share_id".query_opt<ShareRow>()? else {
+        fail err_not_found("Share not found")
+    }
+    let file: FileRow = accessible_file(ctx, share.file_id, RANK_ADMIN)?
+    if !valid_role(role) { fail err_bad("Role must be viewer, editor or admin") }
+    let email: str = sql"SELECT email FROM users WHERE id = ${share.user_id}".scalar<str>() ?? "user"
+    let _ = sql"UPDATE shares SET role = $role WHERE id = $share_id".exec()?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(share.file_id), "share_updated", "Changed ${email} to ${role}")?
+    sharing_info(ctx, file.id)?
+}
+
+pub fn remove_share(ctx: AuthCtx, share_id: i64) -> SharingInfo
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    require_auth(ctx)?
+    let .Some(share) = sql"SELECT id, file_id, user_id, role, created_by, created_at FROM shares WHERE id = $share_id".query_opt<ShareRow>()? else {
+        fail err_not_found("Share not found")
+    }
+    let file: FileRow = accessible_file(ctx, share.file_id, RANK_ADMIN)?
+    let email: str = sql"SELECT email FROM users WHERE id = ${share.user_id}".scalar<str>() ?? "user"
+    let _ = sql"DELETE FROM shares WHERE id = $share_id".exec()?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(share.file_id), "share_removed", "Removed access for ${email}")?
+    sharing_info(ctx, file.id)?
+}
+
+pub fn upsert_link(ctx: AuthCtx, file_id: i64, access: str, role: str, expires_in_days: Option<i64>) -> SharingInfo
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, AppErr, std.os.Errno }
+{
+    require_auth(ctx)?
+    let file: FileRow = accessible_file(ctx, file_id, RANK_ADMIN)?
+    if !valid_link_access(access) { fail err_bad("Link access must be public or restricted") }
+    if !valid_link_role(role) { fail err_bad("Link role must be viewer or editor") }
+    let now: i64 = now_ms()
+    let expires: Option<i64> = match expires_in_days {
+        .Some(days) => if days <= 0i64 { Option.None } else if days > 3650i64 { fail err_bad("Link expiry cannot exceed 10 years") } else { Option.Some(now + days * 86_400_000i64) },
+        .None => Option.None,
+    }
+    match link_row_for_file(file.id)? {
+        .Some(existing) => {
+            let _ = sql"UPDATE share_links SET access_mode = $access, role = $role, expires_at = $expires, revoked = 0 WHERE id = ${existing.id}".exec()?
+            let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file.id), "link_updated", "Link set to ${access} ${role}")?
+        },
+        .None => {
+            let token: str = random_hex(24u64)?
+            let _ = sql"INSERT INTO share_links(file_id, token, access_mode, role, expires_at, created_by, created_at) VALUES($file_id, $token, $access, $role, $expires, ${ctx.user_id}, $now)".exec()?
+            let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file.id), "link_created", "Created ${access} ${role} link")?
+        },
+    }
+    sharing_info(ctx, file.id)?
+}
+
+pub fn revoke_link(ctx: AuthCtx, file_id: i64) -> SharingInfo
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    require_auth(ctx)?
+    let file: FileRow = accessible_file(ctx, file_id, RANK_ADMIN)?
+    let _ = sql"DELETE FROM share_links WHERE file_id = $file_id".exec()?
+    let _ = log_activity(ctx.actor_user_id, ctx.actor_name, Option.Some(file_id), "link_revoked", "Removed the share link")?
+    sharing_info(ctx, file.id)?
+}
+
+pub fn ctx_for_link(user: Option<UserRow>, link: ShareLinkRow) -> AuthCtx {
+    let ctx: AuthCtx = match user {
+        .Some(u) => ctx_from_user(u),
+        .None => anonymous_ctx(),
+    }
+    attach_link(mut ctx, link)
+    ctx
+}
+
+fn public_root(root: FileRow, move items: Vec<FileItem>, move crumbs: Vec<Crumb>, parent_id: Option<i64>, access: str, role: str, expires_at: Option<i64>, signed_in: bool, item_ctx: AuthCtx) -> PublicLinkResponse
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let root_item: Option<FileItem> = if effective_role(item_ctx, root)? >= RANK_VIEWER { Option.Some(file_item_for(item_ctx, root)?) } else { Option.None }
+    PublicLinkResponse {
+        requires_auth: false,
+        signed_in,
+        access: access.clone(),
+        role: role.clone(),
+        expires_at,
+        root: root_item,
+        items,
+        breadcrumbs: crumbs,
+        parent_id,
+    }
+}
+
+/// Resolves a public link for the share page. Unknown, revoked, expired or trashed roots all
+/// appear as 404. Restricted links answer with `requires_auth` when no user session exists.
+pub fn resolve_public_link(token: str, folder_id: Option<i64>, req: http.Request) -> PublicLinkResponse
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let .Some(link) = active_link_by_token(token)? else {
+        fail err_not_found("This link is invalid, expired or has been turned off")
+    }
+    let signed_in: bool = ctx_from_request(req)?.user_id > 0i64
+    if link.access_mode == "restricted" && !signed_in {
+        return PublicLinkResponse {
+            requires_auth: true,
+            signed_in: false,
+            access: link.access_mode.clone(),
+            role: link.role.clone(),
+            expires_at: link.expires_at,
+            root: Option.None,
+            items: Vec.new<FileItem>(),
+            breadcrumbs: Vec.new<Crumb>(),
+            parent_id: folder_id,
+        }
+    }
+    let user: Option<UserRow> = if signed_in {
+        // The session was already validated by ctx_from_request.
+        let ctx0: AuthCtx = ctx_from_request(req)?
+        user_by_id(ctx0.user_id)?
+    } else { Option.None }
+    let ctx: AuthCtx = ctx_for_link(user, link)
+    let root: FileRow = get_file(link.file_id)?
+    if trashed_effective(root)? { fail err_not_found("This link is invalid, expired or has been turned off") }
+    let (items, crumbs, parent_id): (Vec<FileItem>, Vec<Crumb>, Option<i64>) = if root.kind == "folder" {
+        let target_id: i64 = folder_id ?? root.id
+        let target: FileRow = accessible_file(ctx, target_id, RANK_VIEWER)?
+        if target.kind != "folder" { fail err_bad("Item is not a folder") }
+        let (_, children) = list_children(ctx, target.id)?
+        let mut_crumbs: Vec<Crumb> = crumbs_for(ctx, target)?
+        (children, mut_crumbs, Option.Some(target.id))
+    } else {
+        (Vec.new<FileItem>(), crumbs_for(ctx, root)?, Option.None)
+    }
+    public_root(root, move items, move crumbs, parent_id, link.access_mode, link.role, link.expires_at, signed_in, ctx)?
+}

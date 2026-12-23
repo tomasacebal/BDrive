@@ -1,0 +1,342 @@
+/// Authentication: Argon2id password hashing, opaque server-side sessions, cookies and request
+/// principals (signed-in users plus optional share-link grants).
+namespace bdrive
+
+/// OWASP minimum Argon2id work factor: 19 MiB, 2 passes, 1 lane.
+const ARGON_MEM_KIB: u32 = 19_456u32
+const ARGON_ITERS: u32 = 2u32
+const ARGON_PAR: u32 = 1u32
+const ARGON_SALT_BYTES: u64 = 16u64
+const ARGON_TAG_BYTES: u64 = 32u64
+
+pub const SESSION_COOKIE: str = "bdrive_session"
+
+/// The authenticated principal and effective link grant for one request.
+pub struct AuthCtx {
+    pub user_id: i64
+    pub user_name: str
+    pub user_email: str
+    pub user_role: str
+    pub user_quota: i64
+    pub link_id: i64
+    pub link_file_id: i64
+    pub link_role: str
+    pub link_access: str
+    pub actor_user_id: Option<i64>
+    pub actor_name: str
+}
+
+pub fn anonymous_ctx() -> AuthCtx {
+    AuthCtx {
+        user_id: 0i64,
+        user_name: "",
+        user_email: "",
+        user_role: "",
+        user_quota: 0i64,
+        link_id: 0i64,
+        link_file_id: 0i64,
+        link_role: "",
+        link_access: "",
+        actor_user_id: Option.None,
+        actor_name: "",
+    }
+}
+
+pub fn ctx_from_user(user: UserRow) -> AuthCtx {
+    AuthCtx {
+        user_id: user.id,
+        user_name: user.name.clone(),
+        user_email: user.email.clone(),
+        user_role: user.role.clone(),
+        user_quota: user.quota_bytes,
+        link_id: 0i64,
+        link_file_id: 0i64,
+        link_role: "",
+        link_access: "",
+        actor_user_id: Option.Some(user.id),
+        actor_name: user.name.clone(),
+    }
+}
+
+pub fn is_admin(ctx: AuthCtx) -> bool {
+    ctx.user_id > 0i64 && ctx.user_role == "admin"
+}
+
+pub fn require_auth(ctx: AuthCtx) -> () fails { AppErr } {
+    if ctx.user_id <= 0i64 {
+        fail err_auth("Sign in to continue")
+    }
+}
+
+pub fn require_admin(ctx: AuthCtx) -> () fails { AppErr } {
+    require_auth(ctx)?
+    if !is_admin(ctx) {
+        fail err_forbidden("Administrator access is required")
+    }
+}
+
+pub fn attach_link(mut ctx: AuthCtx, link: ShareLinkRow) {
+    ctx.link_id = link.id
+    ctx.link_file_id = link.file_id
+    ctx.link_role = link.role.clone()
+    ctx.link_access = link.access_mode.clone()
+    if ctx.user_id <= 0i64 {
+        ctx.actor_user_id = Option.None
+        ctx.actor_name = "Link guest"
+    }
+}
+
+// Password hashing
+
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, AppErr } {
+    let salt: Vec<u8> = std.sys.Random.bytes(ARGON_SALT_BYTES)?
+    let pwd: [u8] = password
+    let tag: Vec<u8> = try {
+        std.crypto.argon2id(pwd, salt.view_of(), ARGON_MEM_KIB, ARGON_ITERS, ARGON_PAR, ARGON_TAG_BYTES)?
+    } catch {
+        _ => fail AppErr { status: 500u16, code: "crypto_error", message: "Password hashing failed" },
+    }
+    let out: str = "argon2id$$v=19$$m=${ARGON_MEM_KIB},t=${ARGON_ITERS},p=${ARGON_PAR}$$"
+    out.push(std.enc.hex_str(salt.view_of()))
+    out.push("$")
+    out.push(std.enc.hex_str(tag.view_of()))
+    out
+}
+
+fn parse_hash_param(part: str) -> Option<u32> {
+    let raw: str = try {
+        std.text.split_once(part, "=")?.after
+    } catch {
+        std.NotFound {} => return .None,
+    }
+    if raw.len() == 0u64 || raw.len() > 7u64 { return .None }
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let n: u64 = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if n == 0u64 || n > 1_048_576u64 { return .None }
+    .Some(n.to_u32())
+}
+
+/// Constant-time verification of an encoded Argon2id hash. Malformed encodings return false.
+pub fn verify_password(password: str, encoded: str) -> bool {
+    let parts: Vec<str> = encoded.split("$")
+    if parts.len() != 5u64 { return false }
+    if parts[0] != "argon2id" || parts[1] != "v=19" { return false }
+    let settings: Vec<str> = parts[2].split(",")
+    if settings.len() != 3u64 { return false }
+    if !settings[0].starts_with("m=") || !settings[1].starts_with("t=") || !settings[2].starts_with("p=") { return false }
+    let mem: u32 = match parse_hash_param(settings[0]) { .Some(v) => v, .None => return false }
+    let iters: u32 = match parse_hash_param(settings[1]) { .Some(v) => v, .None => return false }
+    let par: u32 = match parse_hash_param(settings[2]) { .Some(v) => v, .None => return false }
+    // Refuse hashes that request more work than the configured ceiling.
+    if mem > 262_144u32 || iters > 10u32 || par > 8u32 { return false }
+    let salt: Vec<u8> = try {
+        std.enc.hex_decode_vec(parts[3])?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    let expected: Vec<u8> = try {
+        std.enc.hex_decode_vec(parts[4])?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    if salt.len() < 8u64 || expected.len() < 16u64 || expected.len() > 64u64 { return false }
+    let pwd: [u8] = password
+    let actual: Vec<u8> = std.crypto.argon2id(pwd, salt.view_of(), mem, iters, par, expected.len()) ?? Vec.new<u8>()
+    if actual.len() != expected.len() { return false }
+    std.crypto.ct_eq(actual.view_of(), expected.view_of())
+}
+
+/// Spends comparable Argon2id work when an email is unknown, reducing timing side channels.
+pub fn dummy_password_work(password: str) {
+    let salt: [u8; 16] = [0u8; 16]
+    let pwd: [u8] = password
+    let _ = std.crypto.argon2id(pwd, salt, ARGON_MEM_KIB, ARGON_ITERS, ARGON_PAR, ARGON_TAG_BYTES) ?? Vec.new<u8>()
+}
+
+// Sessions and cookies
+
+pub fn create_session(user_id: i64, ip: str, user_agent: str) -> (str, i64)
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    let token: str = random_hex(32u64)?
+    let token_hash: str = sha256_hex_text(token)
+    let now: i64 = now_ms()
+    let expires: i64 = now + SESSION_TTL_MS
+    let _ = sql"DELETE FROM sessions WHERE expires_at < $now".exec()?
+    let _ = sql"INSERT INTO sessions(user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent) VALUES($user_id, $token_hash, $now, $expires, $now, $ip, $user_agent)".exec()?
+    (token, expires)
+}
+
+pub fn delete_session(token: str) -> () needs { sql.Db } fails { sql.Error } {
+    let token_hash: str = sha256_hex_text(token)
+    let _ = sql"DELETE FROM sessions WHERE token_hash = $token_hash".exec()?
+}
+
+pub fn delete_user_sessions(user_id: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE user_id = $user_id".exec()?
+}
+
+pub fn session_user(token: str) -> Option<UserRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if token.len() < 32u64 || token.len() > 256u64 { return .None }
+    let token_hash: str = sha256_hex_text(token)
+    let .Some(session) = sql"SELECT id, user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent FROM sessions WHERE token_hash = $token_hash".query_opt<SessionRow>()? else {
+        return .None
+    }
+    let now: i64 = now_ms()
+    if session.expires_at <= now { return .None }
+    let .Some(user) = user_by_id(session.user_id)? else { return .None }
+    if user.disabled { return .None }
+    if now - session.last_seen_at > 300_000i64 {
+        let _ = sql"UPDATE sessions SET last_seen_at = $now WHERE id = ${session.id}".exec()?
+    }
+    .Some(user)
+}
+
+pub fn cookie_value(req: http.Request, name: str) -> Option<str> {
+    let .Some(header) = req.header("Cookie") else { return .None }
+    let parts: Vec<str> = header.split(";")
+    for part in parts {
+        let trimmed: str = part.trim()
+        let pair = try {
+            std.text.split_once(trimmed, "=")?
+        } catch {
+            std.NotFound {} => continue,
+        }
+        if pair.before.trim() == name {
+            return .Some(pair.after.trim().clone())
+        }
+    }
+    .None
+}
+
+pub fn session_cookie_header(token: str, secure: bool) -> str {
+    let out: str = "${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+    if secure { out.push("; Secure") }
+    out
+}
+
+pub fn clear_cookie_header(secure: bool) -> str {
+    let out: str = "${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+    if secure { out.push("; Secure") }
+    out
+}
+
+pub fn request_is_https(req: http.Request) -> bool needs { std.sys.Env } {
+    if req.header("X-Forwarded-Proto") is .Some(proto) {
+        if proto.trim().lower() == "https" { return true }
+    }
+    if std.sys.Env.var("BDRIVE_COOKIE_SECURE") is .Some(env) {
+        return parse_bool_text(env.trim().lower())
+    }
+    false
+}
+
+// Share-link lookup
+
+pub fn active_link_by_token(token: str) -> Option<ShareLinkRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if token.len() < 24u64 || token.len() > 128u64 { return .None }
+    let .Some(link) = sql"SELECT id, file_id, token, access_mode, role, expires_at, created_by, created_at, revoked FROM share_links WHERE token = $token".query_opt<ShareLinkRow>()? else {
+        return .None
+    }
+    if link.revoked { return .None }
+    let now: i64 = now_ms()
+    if link.expires_at is .Some(exp) {
+        if exp <= now { return .None }
+    }
+    .Some(link)
+}
+
+pub fn cookie_token(req: http.Request) -> Option<str> {
+    cookie_value(req, SESSION_COOKIE)
+}
+
+pub fn share_token_from_request(req: http.Request) -> Option<str> {
+    if req.header("X-BDrive-Share-Token") is .Some(raw) {
+        let t: str = raw.trim()
+        if t.len() > 0u64 { return .Some(t) }
+    }
+    let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+    let q: str = query_value(raw_query, "share_token")
+    if q.len() > 0u64 { return .Some(q) }
+    Option.None
+}
+
+/// Resolves the request principal from the session cookie and an optional share-link token.
+pub fn ctx_from_request(req: http.Request) -> AuthCtx needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ctx: AuthCtx = anonymous_ctx()
+    if cookie_token(req) is .Some(token) {
+        if session_user(token)? is .Some(user) {
+            ctx = ctx_from_user(user)
+        }
+    }
+    if share_token_from_request(req) is .Some(lt) {
+        if active_link_by_token(lt)? is .Some(link) {
+            // Restricted links only apply to signed-in users.
+            if link.access_mode == "public" || ctx.user_id > 0i64 {
+                attach_link(mut ctx, link)
+            }
+        }
+    }
+    ctx
+}
+
+// Login throttling
+
+fn attempt_key(email: str) -> str {
+    "login:${email}"
+}
+
+pub fn login_locked(email: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key: str = attempt_key(email)
+    let .Some(row) = sql"SELECT key, failures, first_at, locked_until FROM login_attempts WHERE key = $key".query_opt<AttemptRow>()? else {
+        return false
+    }
+    let now: i64 = now_ms()
+    row.locked_until > now
+}
+
+pub fn login_failed(email: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key: str = attempt_key(email)
+    let now: i64 = now_ms()
+    let .Some(row) = sql"SELECT key, failures, first_at, locked_until FROM login_attempts WHERE key = $key".query_opt<AttemptRow>()? else {
+        let _ = sql"INSERT INTO login_attempts(key, failures, first_at, locked_until) VALUES($key, 1, $now, 0)".exec()?
+        return
+    }
+    let failures: i64 = row.failures + 1i64
+    let first_at: i64 = row.first_at
+    let locked: i64 = 0i64
+    if now - first_at > LOGIN_WINDOW_MS {
+        failures = 1i64
+        let _ = sql"UPDATE login_attempts SET failures = $failures, first_at = $now, locked_until = 0 WHERE key = $key".exec()?
+        return
+    }
+    if failures >= LOGIN_MAX_FAILURES {
+        locked = now + LOGIN_WINDOW_MS
+    }
+    let _ = sql"UPDATE login_attempts SET failures = $failures, locked_until = $locked WHERE key = $key".exec()?
+}
+
+pub fn login_succeeded(email: str) -> () needs { sql.Db } fails { sql.Error } {
+    let key: str = attempt_key(email)
+    let _ = sql"DELETE FROM login_attempts WHERE key = $key".exec()?
+}
+
+test "password hashing round-trips and rejects bad passwords" {
+    provide { std.sys.Random.Fixed } {
+        let h: str = hash_password("correct horse 42")?
+        assert h.starts_with("argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert verify_password("correct horse 42", h)
+        assert !verify_password("wrong horse 42", h)
+        assert !verify_password("correct horse 42", "garbage")
+        assert !verify_password("correct horse 42", "argon2id$$v=19$$m=99999999,t=2,p=1$$00$$00")
+    }
+}

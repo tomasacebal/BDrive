@@ -1,0 +1,966 @@
+/// HTTP JSON API, public share endpoint, binary content delivery and static file routes.
+namespace bdrive
+
+// Route ids, in the same order as routes().
+const R_BOOTSTRAP: u32 = 0u32
+const R_SETUP: u32 = 1u32
+const R_LOGIN: u32 = 2u32
+const R_LOGOUT: u32 = 3u32
+const R_ME: u32 = 4u32
+const R_ME_PATCH: u32 = 5u32
+const R_DIRECTORY: u32 = 6u32
+const R_ADMIN_USERS: u32 = 7u32
+const R_ADMIN_USER_CREATE: u32 = 8u32
+const R_ADMIN_USER: u32 = 9u32
+const R_ADMIN_USER_DELETE: u32 = 10u32
+const R_ADMIN_OVERVIEW: u32 = 11u32
+const R_FILES: u32 = 12u32
+const R_FOLDERS: u32 = 13u32
+const R_FOLDER_CREATE: u32 = 14u32
+const R_FILE: u32 = 15u32
+const R_FILE_RENAME: u32 = 16u32
+const R_FILE_STAR: u32 = 17u32
+const R_FILE_MOVE: u32 = 18u32
+const R_FILE_COPY: u32 = 19u32
+const R_FILE_TRASH: u32 = 20u32
+const R_FILE_RESTORE: u32 = 21u32
+const R_FILE_DELETE: u32 = 22u32
+const R_TRASH_EMPTY: u32 = 23u32
+const R_FILE_CONTENT: u32 = 24u32
+const R_FILE_VERSIONS: u32 = 25u32
+const R_VERSION_RESTORE: u32 = 26u32
+const R_FILE_TEXT: u32 = 27u32
+const R_SHARES: u32 = 28u32
+const R_SHARE_ADD: u32 = 29u32
+const R_SHARE_PATCH: u32 = 30u32
+const R_SHARE_REMOVE: u32 = 31u32
+const R_LINK: u32 = 32u32
+const R_LINK_DELETE: u32 = 33u32
+const R_UPLOADS: u32 = 34u32
+const R_UPLOAD_CHUNK: u32 = 35u32
+const R_UPLOAD_COMPLETE: u32 = 36u32
+const R_UPLOAD_ABORT: u32 = 37u32
+const R_FILE_ACTIVITY: u32 = 38u32
+const R_ACTIVITY: u32 = 39u32
+const R_SEARCH: u32 = 40u32
+const R_FILE_ARCHIVE: u32 = 41u32
+const R_ARCHIVE_CONTENT: u32 = 42u32
+const R_PUBLIC_LINK: u32 = 43u32
+const R_HEALTH: u32 = 44u32
+const R_INDEX: u32 = 45u32
+const R_SHARE_PAGE: u32 = 46u32
+const R_APP_JS: u32 = 47u32
+const R_API_JS: u32 = 48u32
+const R_UI_JS: u32 = 49u32
+const R_DRIVE_JS: u32 = 50u32
+const R_PREVIEW_JS: u32 = 51u32
+const R_ADMIN_JS: u32 = 52u32
+const R_SHARE_JS: u32 = 53u32
+const R_STYLES: u32 = 54u32
+const R_FAVICON: u32 = 55u32
+const R_STATIC: u32 = 56u32
+const R_UPLOADS_LIST: u32 = 57u32
+const R_UPLOAD_STATUS: u32 = 58u32
+const R_SETTINGS: u32 = 59u32
+const R_SETTINGS_PATCH: u32 = 60u32
+const R_SETTINGS_JS: u32 = 61u32
+const R_TRANSFER_JS: u32 = 62u32
+const R_SHA256_JS: u32 = 63u32
+
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/api/bootstrap"),
+        http.post_route("/api/setup"),
+        http.post_route("/api/login"),
+        http.post_route("/api/logout"),
+        http.get_route("/api/me"),
+        http.patch_route("/api/me"),
+        http.get_route("/api/users/directory"),
+        http.get_route("/api/users"),
+        http.post_route("/api/users"),
+        http.patch_route("/api/users/{id}"),
+        http.delete_route("/api/users/{id}"),
+        http.get_route("/api/admin/overview"),
+        http.get_route("/api/files"),
+        http.get_route("/api/folders"),
+        http.post_route("/api/folders"),
+        http.get_route("/api/files/{id}"),
+        http.post_route("/api/files/{id}/rename"),
+        http.post_route("/api/files/{id}/star"),
+        http.post_route("/api/files/{id}/move"),
+        http.post_route("/api/files/{id}/copy"),
+        http.post_route("/api/files/{id}/trash"),
+        http.post_route("/api/files/{id}/restore"),
+        http.delete_route("/api/files/{id}"),
+        http.post_route("/api/trash/empty"),
+        http.get_route("/api/files/{id}/content"),
+        http.get_route("/api/files/{id}/versions"),
+        http.post_route("/api/files/{id}/versions/{version_id}/restore"),
+        http.post_route("/api/files/{id}/text"),
+        http.get_route("/api/files/{id}/shares"),
+        http.post_route("/api/files/{id}/shares"),
+        http.patch_route("/api/shares/{id}"),
+        http.delete_route("/api/shares/{id}"),
+        http.post_route("/api/files/{id}/link"),
+        http.delete_route("/api/files/{id}/link"),
+        http.post_route("/api/uploads"),
+        http.put_route("/api/uploads/{id}/chunk"),
+        http.post_route("/api/uploads/{id}/complete"),
+        http.delete_route("/api/uploads/{id}"),
+        http.get_route("/api/files/{id}/activity"),
+        http.get_route("/api/activity"),
+        http.get_route("/api/search"),
+        http.post_route("/api/files/{id}/archive"),
+        http.get_route("/api/archives/{id}/content"),
+        http.get_route("/api/public/links/{token}"),
+        http.get_route("/api/health"),
+        http.get_route("/"),
+        http.get_route("/s/{token}"),
+        http.get_route("/app.js"),
+        http.get_route("/api.js"),
+        http.get_route("/ui.js"),
+        http.get_route("/drive.js"),
+        http.get_route("/preview.js"),
+        http.get_route("/admin.js"),
+        http.get_route("/share.js"),
+        http.get_route("/styles.css"),
+        http.get_route("/favicon.ico"),
+        http.get_route("/static/{name}"),
+        http.get_route("/api/uploads"),
+        http.get_route("/api/uploads/{id}"),
+        http.get_route("/api/settings"),
+        http.patch_route("/api/settings"),
+        http.get_route("/settings.js"),
+        http.get_route("/transfer.js"),
+        http.get_route("/sha256.js"),
+    ]
+}
+
+// Request and response bodies
+
+@derive(std.Json)
+pub struct SetupReq {
+    pub name: str
+    pub email: str
+    pub password: str
+}
+
+@derive(std.Json)
+pub struct LoginReq {
+    pub email: str
+    pub password: str
+}
+
+@derive(std.Json)
+pub struct BootstrapResp {
+    pub setup_required: bool
+    pub user: Option<UserItem>
+    pub quota: Option<QuotaInfo>
+}
+
+@derive(std.Json)
+pub struct AccountResp {
+    pub user: UserItem
+    pub quota: QuotaInfo
+}
+
+@derive(std.Json)
+pub struct MePatchReq {
+    pub name: Option<str> = Option.None
+    pub current_password: str = ""
+    pub new_password: Option<str> = Option.None
+}
+
+@derive(std.Json)
+pub struct CreateFolderReq {
+    pub name: str
+    pub parent_id: Option<i64> = Option.None
+}
+
+@derive(std.Json)
+pub struct RenameReq {
+    pub name: str
+}
+
+@derive(Copy, std.Json)
+pub struct StarReq {
+    pub starred: bool
+}
+
+@derive(Copy, std.Json)
+pub struct ParentReq {
+    pub parent_id: Option<i64> = Option.None
+}
+
+@derive(std.Json)
+pub struct TextReq {
+    pub content: str
+}
+
+@derive(std.Json)
+pub struct TextSaveResp {
+    pub item: FileItem
+    pub version_no: i64
+}
+
+@derive(std.Json)
+pub struct ShareAddReq {
+    pub email: str
+    pub role: str
+}
+
+@derive(std.Json)
+pub struct RoleReq {
+    pub role: str
+}
+
+@derive(std.Json)
+pub struct LinkReq {
+    pub access: str
+    pub role: str
+    pub expires_in_days: Option<i64> = Option.None
+}
+
+@derive(std.Json)
+pub struct UploadInitReq {
+    pub name: str = ""
+    pub size: i64
+    pub parent_id: Option<i64> = Option.None
+    pub file_id: Option<i64> = Option.None
+    pub chunk_size: Option<i64> = Option.None
+    pub client_key: str = ""
+    pub checksum: Option<str> = Option.None
+}
+
+@derive(std.Json)
+pub struct UploadListResp {
+    pub items: Vec<UploadStatusResponse>
+}
+
+@derive(std.Json)
+pub struct AdminUserCreateReq {
+    pub name: str
+    pub email: str
+    pub password: str
+    pub role: str = "user"
+    pub quota_bytes: i64 = 0i64
+}
+
+@derive(std.Json)
+pub struct AdminUserPatchReq {
+    pub name: Option<str> = Option.None
+    pub role: Option<str> = Option.None
+    pub quota_bytes: Option<i64> = Option.None
+    pub disabled: Option<bool> = Option.None
+    pub new_password: Option<str> = Option.None
+}
+
+@derive(Copy, std.Json)
+pub struct OkResp {
+    pub ok: bool
+}
+
+@derive(std.Json)
+pub struct FileListResp {
+    pub items: Vec<FileItem>
+    pub parent: Option<FileItem>
+    pub breadcrumbs: Vec<Crumb>
+}
+
+@derive(std.Json)
+pub struct FileDetailResp {
+    pub item: FileItem
+    pub breadcrumbs: Vec<Crumb>
+    pub owner_email: str
+}
+
+@derive(std.Json)
+pub struct VersionsResp {
+    pub items: Vec<VersionItem>
+}
+
+@derive(std.Json)
+pub struct ActivityResp {
+    pub items: Vec<ActivityItem>
+}
+
+@derive(std.Json)
+pub struct FoldersResp {
+    pub items: Vec<FolderOption>
+}
+
+@derive(std.Json)
+pub struct UsersResp {
+    pub items: Vec<UserItem>
+}
+
+@derive(std.Json)
+pub struct DirectoryResp {
+    pub items: Vec<DirectoryUser>
+}
+
+fn client_ip(req: http.Request) -> str {
+    if req.header("X-Forwarded-For") is .Some(raw) {
+        let first: str = raw.split(",")[0].trim().clone()
+        if first.len() <= 64u64 { return first }
+    }
+    ""
+}
+
+fn client_agent(req: http.Request) -> str {
+    let ua: str = req.header("User-Agent") ?? ""
+    if ua.len() > 300u64 { ua[..300u64].clone() } else { ua }
+}
+
+fn with_cookie(move resp: http.Response, cookie: str) -> http.Response {
+    resp.with_added_header("Set-Cookie", cookie)
+}
+
+// Authentication handlers
+
+fn handle_bootstrap(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Env }
+    fails { sql.Error }
+{
+    let count: i64 = user_count()?
+    if count == 0i64 {
+        return json_ok(200u16, BootstrapResp { setup_required: true, user: Option.None, quota: Option.None })
+    }
+    let ctx: AuthCtx = ctx_from_request(req)?
+    if ctx.user_id <= 0i64 {
+        return json_ok(200u16, BootstrapResp { setup_required: false, user: Option.None, quota: Option.None })
+    }
+    let user: UserItem = current_user_item(ctx) catch {
+        AppErr { .. } => return json_ok(200u16, BootstrapResp { setup_required: false, user: Option.None, quota: Option.None }),
+        err => fail err,
+    }
+    let quota: QuotaInfo = quota_summary(ctx.user_id)?
+    json_ok(200u16, BootstrapResp { setup_required: false, user: Option.Some(user), quota: Option.Some(quota) })
+}
+
+fn handle_setup(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { sql.Error, std.os.Errno, AppErr }
+{
+    if user_count()? > 0i64 {
+        return json_error(409u16, "setup_complete", "BDrive has already been initialized")
+    }
+    let input: SetupReq = request_json<SetupReq>(req)?
+    let name: str = input.name.trim()
+    if name.len() == 0u64 || name.len() > 100u64 { return app_error_response(err_bad("Name must be between 1 and 100 characters")) }
+    let email: str = valid_email(input.email)?
+    validate_password(input.password)?
+    let hash: str = hash_password(input.password)?
+    let now: i64 = now_ms()
+    let quota: i64 = DEFAULT_QUOTA_BYTES
+    let id: i64 = sql"INSERT INTO users(email, name, password_hash, role, quota_bytes, disabled, created_at, updated_at, last_login_at) VALUES($email, $name, $hash, 'admin', $quota, 0, $now, $now, $now) RETURNING id".returning_one<IdRow>()?.id
+    let _ = log_activity(Option.Some(id), name, Option.None, "instance_initialized", "Created the administrator account")?
+    let (token, _expires) = create_session(id, client_ip(req), client_agent(req))?
+    let user: UserItem = user_item_from(get_user_row(id)?)?
+    let q: QuotaInfo = quota_summary(id)?
+    let resp: http.Response = json_ok(201u16, AccountResp { user, quota: q })
+    with_cookie(resp, session_cookie_header(token, request_is_https(req)))
+}
+
+fn handle_login(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { sql.Error, std.os.Errno, AppErr }
+{
+    let input: LoginReq = request_json<LoginReq>(req)?
+    let email: str = input.email.trim().lower()
+    if email.len() == 0u64 || input.password.len() == 0u64 {
+        return json_error(400u16, "bad_request", "Email and password are required")
+    }
+    if login_locked(email)? {
+        return app_error_response(err_rate("Too many sign-in attempts. Try again in 15 minutes."))
+    }
+    let .Some(user) = user_by_email(email)? else {
+        dummy_password_work(input.password)
+        login_failed(email)?
+        return json_error(401u16, "invalid_credentials", "Incorrect email or password")
+    }
+    let valid: bool = verify_password(input.password, user.password_hash) && !user.disabled
+    if !valid {
+        login_failed(email)?
+        return json_error(401u16, "invalid_credentials", "Incorrect email or password")
+    }
+    login_succeeded(email)?
+    let now: i64 = now_ms()
+    let _ = sql"UPDATE users SET last_login_at = $now WHERE id = ${user.id}".exec()?
+    let (token, _expires) = create_session(user.id, client_ip(req), client_agent(req))?
+    let fresh: UserRow = get_user_row(user.id)?
+    let item: UserItem = user_item_from(fresh)?
+    let q: QuotaInfo = quota_summary(user.id)?
+    let resp: http.Response = json_ok(200u16, AccountResp { user: item, quota: q })
+    with_cookie(resp, session_cookie_header(token, request_is_https(req)))
+}
+
+fn handle_logout(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Env }
+    fails { sql.Error }
+{
+    if cookie_token(req) is .Some(token) {
+        delete_session(token)?
+    }
+    let resp: http.Response = json_ok(200u16, OkResp { ok: true })
+    with_cookie(resp, clear_cookie_header(request_is_https(req)))
+}
+
+fn handle_me(ctx: AuthCtx, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Env }
+    fails { sql.Error, AppErr }
+{
+    let user: UserItem = current_user_item(ctx)?
+    let q: QuotaInfo = quota_summary(ctx.user_id)?
+    json_ok(200u16, AccountResp { user, quota: q })
+}
+
+fn handle_me_patch(ctx: AuthCtx, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { sql.Error, std.os.Errno, AppErr }
+{
+    let input: MePatchReq = request_json<MePatchReq>(req)?
+    let (user, changed) = update_me(ctx, input.name, input.current_password, input.new_password)?
+    let q: QuotaInfo = quota_summary(user.id)?
+    let mut_resp: http.Response = json_ok(200u16, AccountResp { user, quota: q })
+    if changed {
+        let (token, _expires) = create_session(ctx.user_id, client_ip(req), client_agent(req))?
+        return with_cookie(mut_resp, session_cookie_header(token, request_is_https(req)))
+    }
+    mut_resp
+}
+
+// File listing and metadata
+
+fn handle_files(ctx: AuthCtx, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+    let parent_opt: Option<i64> = optional_query_id(req, "parent_id")?
+    if parent_opt is .Some(pid) {
+        let (parent, items) = list_children(ctx, pid)?
+        let parent_item: FileItem = file_item_for(ctx, parent)?
+        let crumbs: Vec<Crumb> = crumbs_for(ctx, parent)?
+        return json_ok(200u16, FileListResp { items, parent: Option.Some(parent_item), breadcrumbs: crumbs })
+    }
+    let view: str = query_value(raw_query, "view")
+    if view == "shared" {
+        let items: Vec<FileItem> = list_shared_with_me(ctx)?
+        return json_ok(200u16, FileListResp { items, parent: Option.None, breadcrumbs: Vec.new<Crumb>() })
+    }
+    if view == "recent" {
+        let items: Vec<FileItem> = list_recent(ctx)?
+        return json_ok(200u16, FileListResp { items, parent: Option.None, breadcrumbs: Vec.new<Crumb>() })
+    }
+    if view == "starred" {
+        let items: Vec<FileItem> = list_starred(ctx)?
+        return json_ok(200u16, FileListResp { items, parent: Option.None, breadcrumbs: Vec.new<Crumb>() })
+    }
+    if view == "trash" {
+        let items: Vec<FileItem> = list_trash(ctx)?
+        return json_ok(200u16, FileListResp { items, parent: Option.None, breadcrumbs: Vec.new<Crumb>() })
+    }
+    let items: Vec<FileItem> = list_my_root(ctx)?
+    json_ok(200u16, FileListResp { items, parent: Option.None, breadcrumbs: Vec.new<Crumb>() })
+}
+
+fn handle_file_detail(ctx: AuthCtx, file_id: i64) -> http.Response needs { sql.Db } fails { sql.Error, AppErr } {
+    let file: FileRow = accessible_file(ctx, file_id, RANK_VIEWER)?
+    let item: FileItem = file_item_for(ctx, file)?
+    let crumbs: Vec<Crumb> = crumbs_for(ctx, file)?
+    let owner_email: str = sql"SELECT email FROM users WHERE id = ${file.owner_id}".scalar<str>() ?? ""
+    json_ok(200u16, FileDetailResp { item, breadcrumbs: crumbs, owner_email })
+}
+
+// Content delivery
+
+fn content_response_from_version(ctx: AuthCtx, file: FileRow, version: VersionRow, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { sql.Error, std.sys.IoError }
+{
+    let total: u64 = version.size_bytes.to_u64()
+    let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+    let query_mode: bool = raw_query.contains("offset=") || raw_query.contains("limit=")
+    let mut_start: u64 = 0u64
+    let mut_len: u64 = 0u64
+    let mut_partial: bool = false
+    if total == 0u64 {
+        if query_mode {
+            let off_q: u64 = query_u64(raw_query, "offset") ?? 0u64
+            if off_q > 0u64 { return json_error(416u16, "range_not_satisfiable", "Range cannot be satisfied") }
+        }
+        let empty: Vec<u8> = Vec.new<u8>()
+        let base: http.Response = http.Response.bytes(200u16, empty).with_content_type(serve_content_type(file.name))
+        let base: http.Response = base.with_added_header("Content-Disposition", content_disposition("inline", file.name))
+        let base: http.Response = base.with_added_header("Accept-Ranges", "bytes")
+        let base: http.Response = base.with_added_header("X-BDrive-File-Size", "0")
+        let base: http.Response = base.with_added_header("X-BDrive-Offset", "0")
+        let base: http.Response = base.with_added_header("X-BDrive-Version-Id", "${version.id}")
+        touch_recent_for(ctx, file.id)?
+        return content_security_headers(base)
+    }
+    if query_mode {
+        let off: u64 = query_u64(raw_query, "offset") ?? 0u64
+        let lim: u64 = query_u64(raw_query, "limit") ?? CHUNK_DOWNLOAD_BYTES
+        if off >= total { return json_error(416u16, "range_not_satisfiable", "Range cannot be satisfied") }
+        let capped: u64 = if lim == 0u64 || lim > MAX_RANGE_RESPONSE_BYTES { if lim == 0u64 { 1u64 } else { MAX_RANGE_RESPONSE_BYTES } } else { lim }
+        let avail: u64 = total - off
+        mut_start = off
+        mut_len = if capped < avail { capped } else { avail }
+        mut_partial = !(mut_start == 0u64 && mut_len == total)
+    } else if req.header("Range") is .Some(range_raw) {
+        let parsed = try {
+            parse_range_header(range_raw, total)?
+        } catch {
+            AppErr { code, message, .. } => return json_error(416u16, code, message),
+        }
+        mut_start = parsed.0
+        mut_len = parsed.1 - parsed.0 + 1u64
+        mut_partial = true
+    } else {
+        mut_start = 0u64
+        let cap: u64 = if total < MAX_RANGE_RESPONSE_BYTES { total } else { MAX_RANGE_RESPONSE_BYTES }
+        mut_len = cap
+        mut_partial = cap < total
+    }
+    let mut_end: u64 = mut_start + mut_len - 1u64
+    let (data, _actual_total) = read_blob_range(version.blob_id, mut_start, mut_len)?
+    if data.len() != mut_len {
+        return json_error(500u16, "missing_content", "Stored content is incomplete")
+    }
+    let status: u16 = if mut_partial { 206u16 } else { 200u16 }
+    let resp: http.Response = http.Response.bytes(status, data).with_content_type(serve_content_type(file.name))
+    let resp: http.Response = resp.with_added_header("Content-Disposition", content_disposition("inline", file.name))
+    let resp: http.Response = resp.with_added_header("Accept-Ranges", "bytes")
+    let resp: http.Response = resp.with_added_header("X-BDrive-File-Size", "${total}")
+    let resp: http.Response = resp.with_added_header("X-BDrive-Offset", "${mut_start}")
+    let resp: http.Response = resp.with_added_header("X-BDrive-Version-Id", "${version.id}")
+    if mut_partial {
+        resp = resp.with_added_header("Content-Range", "bytes ${mut_start}-${mut_end}/${total}")
+    }
+    touch_recent_for(ctx, file.id)?
+    content_security_headers(resp)
+}
+
+fn handle_file_content(ctx: AuthCtx, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let file_id: i64 = param_id(req, 0u64)?
+    let version_id: Option<i64> = optional_query_id(req, "version_id")?
+    let (file, version): (FileRow, VersionRow) = if version_id is .Some(vid) {
+        version_for_access(ctx, file_id, vid)?
+    } else {
+        let file: FileRow = accessible_file(ctx, file_id, RANK_VIEWER)?
+        if file.kind != "file" { return app_error_response(err_bad("Folders do not have file content")) }
+        let .Some(version) = current_version(file)? else {
+            return json_error(404u16, "not_found", "File has no stored content")
+        }
+        (file, version)
+    }
+    if file.kind != "file" { return app_error_response(err_bad("Folders do not have file content")) }
+    content_response_from_version(ctx, file, version, req) catch {
+        std.sys.IoError { .. } => json_error(500u16, "storage_error", "Could not read stored content"),
+        err => fail err,
+    }
+}
+
+fn handle_archive_content(ctx: AuthCtx, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let archive_id: str = req.param(0u64) ?? ""
+    let info: ArchiveInfo = archive_info(ctx, archive_id)?
+    let total: u64 = info.size.to_u64()
+    let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+    let mut_start: u64 = 0u64
+    let mut_len: u64 = 0u64
+    let mut_partial: bool = false
+    if total == 0u64 {
+        let (row, data, _t) = read_archive_range(ctx, archive_id, 0u64, 0u64) catch {
+            std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not read archive"),
+            err => fail err,
+        }
+        let resp: http.Response = http.Response.bytes(200u16, data).with_content_type("application/zip").with_added_header("Content-Disposition", content_disposition("attachment", row.filename))
+        return content_security_headers(resp)
+    }
+    if raw_query.contains("offset=") || raw_query.contains("limit=") {
+        let off: u64 = query_u64(raw_query, "offset") ?? 0u64
+        let lim: u64 = query_u64(raw_query, "limit") ?? CHUNK_DOWNLOAD_BYTES
+        if off >= total { return json_error(416u16, "range_not_satisfiable", "Range cannot be satisfied") }
+        let capped: u64 = if lim == 0u64 { 1u64 } else if lim > MAX_RANGE_RESPONSE_BYTES { MAX_RANGE_RESPONSE_BYTES } else { lim }
+        let avail: u64 = total - off
+        mut_start = off
+        mut_len = if capped < avail { capped } else { avail }
+        mut_partial = !(mut_start == 0u64 && mut_len == total)
+    } else if req.header("Range") is .Some(range_raw) {
+        let parsed = try { parse_range_header(range_raw, total)? } catch {
+            AppErr { code, message, .. } => return json_error(416u16, code, message),
+        }
+        mut_start = parsed.0
+        mut_len = parsed.1 - parsed.0 + 1u64
+        mut_partial = true
+    } else {
+        let cap: u64 = if total < MAX_RANGE_RESPONSE_BYTES { total } else { MAX_RANGE_RESPONSE_BYTES }
+        mut_start = 0u64
+        mut_len = cap
+        mut_partial = cap < total
+    }
+    let (row, data, _t) = read_archive_range(ctx, archive_id, mut_start, mut_len) catch {
+        std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not read archive"),
+        err => fail err,
+    }
+    let status: u16 = if mut_partial { 206u16 } else { 200u16 }
+    let resp: http.Response = http.Response.bytes(status, data).with_content_type("application/zip").with_added_header("Content-Disposition", content_disposition("attachment", row.filename)).with_added_header("Accept-Ranges", "bytes")
+    if mut_partial {
+        resp = resp.with_added_header("Content-Range", "bytes ${mut_start}-${mut_start + mut_len - 1u64}/${total}")
+    }
+    content_security_headers(resp)
+}
+
+// Uploads, versions, sharing, search, admin
+
+fn handle_settings(ctx: AuthCtx, req: http.Request, rid: u32) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Env }
+    fails { sql.Error, AppErr }
+{
+    if rid == R_SETTINGS {
+        return json_ok(200u16, load_settings(is_admin(ctx))?)
+    }
+    require_admin(ctx)?
+    let input: SettingsPatchReq = request_json<SettingsPatchReq>(req)?
+    json_ok(200u16, update_settings(ctx, input)?)
+}
+
+fn handle_uploads(ctx: AuthCtx, req: http.Request, rid: u32) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Fs }
+    fails { sql.Error, std.os.Errno, AppErr, std.sys.IoError }
+{
+    if rid == R_UPLOADS {
+        let input: UploadInitReq = request_json<UploadInitReq>(req)?
+        let resp = init_upload_with_options(ctx, input.name, input.size, input.parent_id, input.file_id, input.chunk_size, input.client_key, input.checksum) catch {
+            AppErr { status, code, message } => return json_error(status, code, message),
+            err => fail err,
+        }
+        return json_ok(201u16, resp)
+    }
+    if rid == R_UPLOADS_LIST {
+        let resp = list_active_uploads(ctx) catch {
+            AppErr { status, code, message } => return json_error(status, code, message),
+            std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not list uploads"),
+            err => fail err,
+        }
+        return json_ok(200u16, UploadListResp { items: resp })
+    }
+    let upload_id: str = req.param(0u64) ?? ""
+    if rid == R_UPLOAD_STATUS {
+        let resp = upload_status(ctx, upload_id) catch {
+            AppErr { status, code, message } => return json_error(status, code, message),
+            std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not read upload status"),
+            err => fail err,
+        }
+        return json_ok(200u16, resp)
+    }
+    if rid == R_UPLOAD_CHUNK {
+        let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+        let checksum_opt: Option<str> = req.header("X-BDrive-Chunk-SHA256")
+        let resp = if query_u64(raw_query, "index") is .Some(idx) {
+            upload_chunk_at(ctx, upload_id, idx.to_i64(), req.body_bytes(), checksum_opt) catch {
+                AppErr { status, code, message } => return json_error(status, code, message),
+                std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not store upload chunk"),
+                err => fail err,
+            }
+        } else if query_u64(raw_query, "offset") is .Some(offset) {
+            upload_chunk(ctx, upload_id, offset.to_i64(), req.body_bytes()) catch {
+                AppErr { status, code, message } => return json_error(status, code, message),
+                std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not store upload chunk"),
+                err => fail err,
+            }
+        } else {
+            return app_error_response(err_bad("Missing chunk index or offset query parameter"))
+        }
+        return json_ok(200u16, resp)
+    }
+    if rid == R_UPLOAD_COMPLETE {
+        let resp = complete_upload(ctx, upload_id) catch {
+            AppErr { status, code, message } => return json_error(status, code, message),
+            std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not finalize upload"),
+            err => fail err,
+        }
+        return json_ok(201u16, resp)
+    }
+    abort_upload(ctx, upload_id) catch {
+        AppErr { status, code, message } => return json_error(status, code, message),
+        std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not abort upload"),
+        err => fail err,
+    }
+    http.Response.no_content()
+}
+
+fn handle_share_action(ctx: AuthCtx, req: http.Request, rid: u32) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, AppErr }
+{
+    if rid == R_SHARES {
+        let file_id: i64 = param_id(req, 0u64)?
+        return json_ok(200u16, sharing_info(ctx, file_id)?)
+    }
+    if rid == R_SHARE_ADD {
+        let file_id: i64 = param_id(req, 0u64)?
+        let input: ShareAddReq = request_json<ShareAddReq>(req)?
+        return json_ok(200u16, add_user_share(ctx, file_id, input.email, input.role)?)
+    }
+    if rid == R_SHARE_PATCH {
+        let share_id: i64 = param_id(req, 0u64)?
+        let input: RoleReq = request_json<RoleReq>(req)?
+        return json_ok(200u16, update_share(ctx, share_id, input.role)?)
+    }
+    if rid == R_SHARE_REMOVE {
+        let share_id: i64 = param_id(req, 0u64)?
+        return json_ok(200u16, remove_share(ctx, share_id)?)
+    }
+    let file_id: i64 = param_id(req, 0u64)?
+    if rid == R_LINK {
+        let input: LinkReq = request_json<LinkReq>(req)?
+        return json_ok(200u16, upsert_link(ctx, file_id, input.access, input.role, input.expires_in_days)?)
+    }
+    json_ok(200u16, revoke_link(ctx, file_id)?)
+}
+
+fn handle_search(ctx: AuthCtx, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+    let filter: SearchFilter = SearchFilter {
+        q: query_value(raw_query, "q"),
+        type_filter: query_value(raw_query, "type"),
+        owner_filter: query_value(raw_query, "owner"),
+        modified: query_value(raw_query, "modified"),
+        min_size: (query_u64(raw_query, "min_size") ?? 0u64).to_i64(),
+        max_size: if query_u64(raw_query, "max_size") is .Some(v) { v.to_i64() } else { -1i64 },
+        starred: query_value(raw_query, "starred"),
+        trash: query_value(raw_query, "trash"),
+    }
+    let items: Vec<FileItem> = search_files(ctx, filter)?
+    json_ok(200u16, FileListResp { items, parent: Option.None, breadcrumbs: Vec.new<Crumb>() })
+}
+
+fn handle_admin(ctx: AuthCtx, req: http.Request, rid: u32) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, std.os.Errno, std.sys.IoError, AppErr }
+{
+    if rid == R_DIRECTORY {
+        let items: Vec<DirectoryUser> = directory_users(ctx)?
+        return json_ok(200u16, DirectoryResp { items })
+    }
+    if rid == R_ADMIN_USERS {
+        let items: Vec<UserItem> = admin_list_users(ctx)?
+        return json_ok(200u16, UsersResp { items })
+    }
+    if rid == R_ADMIN_USER_CREATE {
+        let input: AdminUserCreateReq = request_json<AdminUserCreateReq>(req)?
+        let item: UserItem = admin_create_user(ctx, input.name, input.email, input.password, input.role, input.quota_bytes)?
+        return json_ok(201u16, item)
+    }
+    if rid == R_ADMIN_OVERVIEW {
+        return json_ok(200u16, admin_overview(ctx)?)
+    }
+    if rid == R_ADMIN_USER {
+        let user_id: i64 = param_id(req, 0u64)?
+        let input: AdminUserPatchReq = request_json<AdminUserPatchReq>(req)?
+        let item: UserItem = admin_update_user(ctx, user_id, input.name, input.role, input.quota_bytes, input.disabled, input.new_password)?
+        return json_ok(200u16, item)
+    }
+    let user_id: i64 = param_id(req, 0u64)?
+    admin_delete_user(ctx, user_id)?
+    http.Response.no_content()
+}
+
+/// Authenticated/authorized API dispatch. `check_csrf` and context resolution already ran.
+fn dispatch_route(ctx: AuthCtx, req: http.Request, rid: u32) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { AppErr, sql.Error, std.sys.IoError, std.os.Errno, zip.Error }
+{
+    if rid == R_BOOTSTRAP { return handle_bootstrap(req)? }
+    if rid == R_SETUP { return handle_setup(req)? }
+    if rid == R_LOGIN { return handle_login(req)? }
+    if rid == R_LOGOUT { return handle_logout(req)? }
+    if rid == R_ME { return handle_me(ctx, req)? }
+    if rid == R_ME_PATCH { return handle_me_patch(ctx, req)? }
+    if rid >= R_DIRECTORY && rid <= R_ADMIN_OVERVIEW { return handle_admin(ctx, req, rid)? }
+    if rid == R_ADMIN_USER || rid == R_ADMIN_USER_DELETE { return handle_admin(ctx, req, rid)? }
+    if rid == R_DIRECTORY { return handle_admin(ctx, req, rid)? }
+    if rid == R_FILES { return handle_files(ctx, req)? }
+    if rid == R_SETTINGS || rid == R_SETTINGS_PATCH { return handle_settings(ctx, req, rid)? }
+    if rid == R_UPLOADS_LIST || rid == R_UPLOAD_STATUS { return handle_uploads(ctx, req, rid)? }
+    if rid == R_FOLDERS {
+        let items: Vec<FolderOption> = list_editable_folders(ctx)?
+        return json_ok(200u16, FoldersResp { items })
+    }
+    if rid == R_FOLDER_CREATE {
+        let file_id: i64 = 0i64
+        let _ = file_id
+        let input: CreateFolderReq = request_json<CreateFolderReq>(req)?
+        let (_file, item) = create_folder(ctx, input.name, input.parent_id)?
+        return json_ok(201u16, item)
+    }
+    if rid == R_FILE {
+        return handle_file_detail(ctx, param_id(req, 0u64)?)?
+    }
+    if rid == R_FILE_RENAME {
+        let input: RenameReq = request_json<RenameReq>(req)?
+        return json_ok(200u16, rename_item(ctx, param_id(req, 0u64)?, input.name)?)
+    }
+    if rid == R_FILE_STAR {
+        let input: StarReq = request_json<StarReq>(req)?
+        return json_ok(200u16, set_starred(ctx, param_id(req, 0u64)?, input.starred)?)
+    }
+    if rid == R_FILE_MOVE {
+        let input: ParentReq = request_json<ParentReq>(req)?
+        return json_ok(200u16, move_item(ctx, param_id(req, 0u64)?, input.parent_id)?)
+    }
+    if rid == R_FILE_COPY {
+        let input: ParentReq = request_json<ParentReq>(req)?
+        let item: FileItem = copy_item(ctx, param_id(req, 0u64)?, input.parent_id) catch {
+            std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not copy stored content"),
+            err => fail err,
+        }
+        return json_ok(201u16, item)
+    }
+    if rid == R_FILE_TRASH {
+        return json_ok(200u16, trash_item(ctx, param_id(req, 0u64)?)?)
+    }
+    if rid == R_FILE_RESTORE {
+        return json_ok(200u16, restore_item(ctx, param_id(req, 0u64)?)?)
+    }
+    if rid == R_FILE_DELETE {
+        delete_permanently(ctx, param_id(req, 0u64)?)?
+        return http.Response.no_content()
+    }
+    if rid == R_TRASH_EMPTY {
+        let _count: i64 = empty_trash(ctx)?
+        return json_ok(200u16, OkResp { ok: true })
+    }
+    if rid == R_FILE_CONTENT { return handle_file_content(ctx, req)? }
+    if rid == R_FILE_VERSIONS {
+        let items: Vec<VersionItem> = list_versions(ctx, param_id(req, 0u64)?)?
+        return json_ok(200u16, VersionsResp { items })
+    }
+    if rid == R_VERSION_RESTORE {
+        let file_id: i64 = param_id(req, 0u64)?
+        let version_id: i64 = param_id(req, 1u64)?
+        let item: FileItem = restore_version(ctx, file_id, version_id) catch {
+            std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not restore version content"),
+            err => fail err,
+        }
+        return json_ok(200u16, item)
+    }
+    if rid == R_FILE_TEXT {
+        let input: TextReq = request_json<TextReq>(req)?
+        let file_id: i64 = param_id(req, 0u64)?
+        let (updated, version) = append_text_version(ctx, file_id, input.content) catch {
+            std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not save text content"),
+            err => fail err,
+        }
+        let item: FileItem = file_item_for(ctx, updated)?
+        return json_ok(200u16, TextSaveResp { item, version_no: version.version_no })
+    }
+    if rid >= R_SHARES && rid <= R_LINK_DELETE { return handle_share_action(ctx, req, rid)? }
+    if rid >= R_UPLOADS && rid <= R_UPLOAD_ABORT { return handle_uploads(ctx, req, rid)? }
+    if rid == R_FILE_ACTIVITY {
+        let items: Vec<ActivityItem> = file_activity(ctx, param_id(req, 0u64)?, 100i64)?
+        return json_ok(200u16, ActivityResp { items })
+    }
+    if rid == R_ACTIVITY {
+        let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+        let limit: i64 = (query_u64(raw_query, "limit") ?? 100u64).to_i64()
+        let items: Vec<ActivityItem> = recent_activity(ctx, limit)?
+        return json_ok(200u16, ActivityResp { items })
+    }
+    if rid == R_SEARCH { return handle_search(ctx, req)? }
+    if rid == R_FILE_ARCHIVE {
+        let info: ArchiveInfo = create_folder_archive(ctx, param_id(req, 0u64)?) catch {
+            std.sys.IoError { .. } => return json_error(500u16, "storage_error", "Could not write archive"),
+            err => fail err,
+        }
+        return json_ok(201u16, info)
+    }
+    if rid == R_ARCHIVE_CONTENT { return handle_archive_content(ctx, req)? }
+    if rid == R_PUBLIC_LINK {
+        let token: str = req.param(0u64) ?? ""
+        let folder_id: Option<i64> = optional_query_id(req, "folder_id")?
+        return json_ok(200u16, resolve_public_link(token, folder_id, req)?)
+    }
+    if rid == R_HEALTH {
+        return json_ok(200u16, OkResp { ok: true })
+    }
+    json_error(404u16, "not_found", "Route not found")
+}
+
+fn is_static_route(rid: u32) -> bool {
+    (rid >= R_INDEX && rid <= R_STATIC) || rid == R_SETTINGS_JS || rid == R_TRANSFER_JS || rid == R_SHA256_JS
+}
+
+fn handle_static(req: http.Request, rid: u32) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    if rid == R_INDEX || rid == R_SHARE_PAGE {
+        return serve_web_file("index.html", "text/html; charset=utf-8")
+    }
+    if rid == R_STYLES { return serve_web_file("styles.css", "text/css; charset=utf-8") }
+    if rid == R_APP_JS { return serve_web_file("app.js", "text/javascript; charset=utf-8") }
+    if rid == R_API_JS { return serve_web_file("api.js", "text/javascript; charset=utf-8") }
+    if rid == R_UI_JS { return serve_web_file("ui.js", "text/javascript; charset=utf-8") }
+    if rid == R_DRIVE_JS { return serve_web_file("drive.js", "text/javascript; charset=utf-8") }
+    if rid == R_PREVIEW_JS { return serve_web_file("preview.js", "text/javascript; charset=utf-8") }
+    if rid == R_ADMIN_JS { return serve_web_file("admin.js", "text/javascript; charset=utf-8") }
+    if rid == R_SHARE_JS { return serve_web_file("share.js", "text/javascript; charset=utf-8") }
+    if rid == R_SETTINGS_JS { return serve_web_file("settings.js", "text/javascript; charset=utf-8") }
+    if rid == R_TRANSFER_JS { return serve_web_file("transfer.js", "text/javascript; charset=utf-8") }
+    if rid == R_SHA256_JS { return serve_web_file("sha256.js", "text/javascript; charset=utf-8") }
+    if rid == R_FAVICON { return serve_static_asset("favicon.ico") }
+    let name: str = req.param(0u64) ?? ""
+    serve_static_asset(name)
+}
+
+fn dispatch_api(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+{
+    if req.route_id() == R_HEALTH { return json_ok(200u16, OkResp { ok: true }) }
+    let outcome = try {
+        check_csrf(req)?
+        let ctx: AuthCtx = ctx_from_request(req)?
+        dispatch_route(ctx, req, req.route_id())?
+    } catch {
+        AppErr { status, code, message } => return json_error(status, code, message),
+        _ => return json_error(500u16, "internal_error", "An unexpected server error occurred"),
+    }
+    outcome
+}
+
+/// The BDrive HTTP application service.
+pub layer ApiService: http.App needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            let api_path: [u8] = b"/api/"
+            if bytes_starts_with_bytes(req.path(), api_path) {
+                return json_error(404u16, "not_found", "API route not found")
+            }
+            return res
+        }
+        let rid: u32 = req.route_id()
+        if is_static_route(rid) {
+            let resp: http.Response = handle_static(req, rid)
+            return apply_security_headers(resp, false)
+        }
+        let resp: http.Response = dispatch_api(req)
+        apply_security_headers(resp, true)
+    }
+}

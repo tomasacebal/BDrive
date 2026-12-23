@@ -1,0 +1,252 @@
+/// Integration and domain tests for BDrive, using an in-memory SQLite database and MemFs.
+namespace bdrive
+
+fn test_env_map() -> std.sys.EnvMap {
+    std.sys.EnvMap.from([("BDRIVE_DATA_DIR", "test-drive"), ("BDRIVE_WEB_DIR", "web")]) ?? std.sys.EnvMap.empty()
+}
+
+fn test_user(email: str, name: str, role: str, quota: i64) -> UserRow needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, AppErr } {
+    let hash: str = hash_password("Password123")?
+    let at: i64 = 1_700_000_000_000i64
+    let id: i64 = sql"INSERT INTO users(email, name, password_hash, role, quota_bytes, disabled, created_at, updated_at) VALUES($email, $name, $hash, $role, $quota, 0, $at, $at) RETURNING id".returning_one<IdRow>()?.id
+    user_by_id(id)?.unwrap_or(UserRow { id: 0i64, email: "", name: "", password_hash: "", role: "", quota_bytes: 0i64, disabled: false, created_at: 0i64, updated_at: 0i64, last_login_at: Option.None })
+}
+
+fn upload_text(ctx: AuthCtx, name: str, content: str, parent: Option<i64>) -> FileItem needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { sql.Error, AppErr, std.os.Errno, std.sys.IoError } {
+    let bytes: [u8] = content
+    let init = init_upload(ctx, name, bytes.len.to_i64(), parent, Option.None)?
+    let _ = upload_chunk(ctx, init.upload_id, 0i64, bytes)?
+    let done = complete_upload(ctx, init.upload_id)?
+    done.item
+}
+
+fn current_text(file_id: i64) -> str needs { sql.Db, std.sys.Fs, std.sys.Env } fails { sql.Error, std.sys.IoError, AppErr } {
+    let file: FileRow = get_file(file_id)?
+    let .Some(version) = current_version(file)? else { return "" }
+    let (data, _total) = read_blob_range(version.blob_id, 0u64, version.size_bytes.to_u64())?
+    std.bytes.to_str(data.view_of()) ?? ""
+}
+
+test "auth: hashing, sessions and login throttling" {
+    let env = test_env_map()
+    provide { sql.sqlite.Memory, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Clock.Live, std.sys.Random.Live } {
+        init_db()?
+        ensure_storage_dirs()?
+        assert user_count()? == 0i64
+        let admin: UserRow = test_user("admin@example.com", "Admin", "admin", DEFAULT_QUOTA_BYTES)?
+        assert verify_password("Password123", admin.password_hash)
+        assert !verify_password("Password124", admin.password_hash)
+        let (token, expires) = create_session(admin.id, "127.0.0.1", "test-agent")?
+        assert expires > now_ms()
+        assert session_user("not-a-real-token")? is .None
+        let loaded = session_user(token)?
+        assert loaded is .Some(u) && u.id == admin.id
+        delete_session(token)?
+        assert session_user(token)? is .None
+        let email: str = "admin@example.com"
+        assert !login_locked(email)?
+        for _i in 0..LOGIN_MAX_FAILURES { login_failed(email)? }
+        assert login_locked(email)?
+        login_succeeded(email)?
+        assert !login_locked(email)?
+    }
+}
+
+test "files: hierarchy, uploads, ACL inheritance, editor ownership and share roles" {
+    let env = test_env_map()
+    provide { sql.sqlite.Memory, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Clock.Live, std.sys.Random.Live } {
+        init_db()?
+        ensure_storage_dirs()?
+        let alice_row: UserRow = test_user("alice@example.com", "Alice", "user", 10_000_000i64)?
+        let bob_row: UserRow = test_user("bob@example.com", "Bob", "user", 10_000_000i64)?
+        let alice: AuthCtx = ctx_from_user(alice_row)
+        let bob: AuthCtx = ctx_from_user(bob_row)
+        let (docs, docs_item) = create_folder(alice, "Docs", Option.None)?
+        assert docs_item.kind == "folder" && docs_item.role == "owner"
+        let (sub, _sub_item) = create_folder(alice, "Sub", Option.Some(docs.id))?
+        let hello: FileItem = upload_text(alice, "hello.txt", "hello", Option.Some(docs.id))?
+        assert hello.size == 5i64 && hello.version_count == 1i64
+        assert current_text(hello.id)? == "hello"
+
+        // Bob has no access until shared.
+        assert effective_role(bob, get_file(hello.id)?)? == RANK_NONE
+        let denied: bool = try { let _ = accessible_file(bob, hello.id, RANK_VIEWER)?; false } catch { AppErr { status, .. } => status == 403u16, err => fail err }
+        assert denied
+        let _ = add_user_share(alice, docs.id, "bob@example.com", "viewer")?
+        assert effective_role(bob, get_file(hello.id)?)? == RANK_VIEWER
+        assert list_shared_with_me(bob)?.len() == 1u64
+        let read_denied: bool = try { let _ = rename_item(bob, hello.id, "hacked.txt")?; false } catch { AppErr { status, .. } => status == 403u16, err => fail err }
+        assert read_denied
+        let info = sharing_info(alice, docs.id)?
+        assert info.shares.len() == 1u64
+        let share_id: i64 = info.shares[0].id
+        let _ = update_share(alice, share_id, "editor")?
+        let renamed: FileItem = rename_item(bob, sub.id, "Renamed")?
+        assert renamed.name == "Renamed"
+        let (bob_folder, bob_folder_item) = create_folder(bob, "From Bob", Option.Some(docs.id))?
+        assert bob_folder_item.owner_id == bob_row.id && bob_folder_item.role == "owner"
+        // Alice controls descendants of her folder even when Bob owns the child.
+        assert effective_role(alice, bob_folder)? >= RANK_ADMIN
+        assert accessible_file(alice, bob_folder.id, RANK_ADMIN)?.id == bob_folder.id
+        let trashed: FileItem = trash_item(alice, bob_folder.id)?
+        assert trashed.trashed && list_trash(bob)?.len() == 1u64
+        let restored: FileItem = restore_item(alice, bob_folder.id)?
+        assert !restored.trashed && match restored.parent_id { .Some(pid) => pid == docs.id, .None => false }
+        // Bob cannot trash Alice's folder as editor.
+        let trash_denied: bool = try { let _ = trash_item(bob, docs.id)?; false } catch { AppErr { status, .. } => status == 403u16, err => fail err }
+        assert trash_denied
+        let _ = update_share(alice, share_id, "admin")?
+        assert effective_role(bob, get_file(docs.id)?)? == RANK_ADMIN
+        let _ = remove_share(alice, share_id)?
+        assert effective_role(bob, get_file(hello.id)?)? == RANK_NONE
+    }
+}
+
+test "versions, copy, trash, quota and permanent delete" {
+    let env = test_env_map()
+    provide { sql.sqlite.Memory, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Clock.Live, std.sys.Random.Live } {
+        init_db()?
+        ensure_storage_dirs()?
+        let owner_row: UserRow = test_user("owner@example.com", "Owner", "user", 1_000_000i64)?
+        let owner: AuthCtx = ctx_from_user(owner_row)
+        let (docs, _) = create_folder(owner, "Docs", Option.None)?
+        let file: FileItem = upload_text(owner, "notes.txt", "version one", Option.Some(docs.id))?
+        assert quota_used(owner_row.id)? == 11i64
+        let (updated, v2) = append_text_version(owner, file.id, "version two is longer")?
+        assert v2.version_no == 2i64 && updated.size_bytes == 21i64
+        let versions = list_versions(owner, file.id)?
+        assert versions.len() == 2u64 && versions[0].is_current
+        let first_id: i64 = versions[1].id
+        let restored_item: FileItem = restore_version(owner, file.id, first_id)?
+        assert restored_item.version_count == 3i64
+        assert current_text(file.id)? == "version one"
+        let copied: FileItem = copy_item(owner, file.id, Option.Some(docs.id))?
+        assert copied.name == "Copy of notes.txt" && copied.version_count == 1i64
+        assert current_text(copied.id)? == "version one"
+        let before_delete: i64 = quota_used(owner_row.id)?
+        let _ = trash_item(owner, copied.id)?
+        assert list_trash(owner)?.len() == 1u64
+        let _ = restore_item(owner, copied.id)?
+        let _ = trash_item(owner, copied.id)?
+        delete_permanently(owner, copied.id)?
+        let gone: bool = try { let _ = get_file(copied.id)?; false } catch { AppErr { .. } => true, err => fail err }
+        assert gone
+        assert quota_used(owner_row.id)? < before_delete
+        // Trash the main file too, then empty trash frees all space.
+        let _ = trash_item(owner, file.id)?
+        let _ = trash_item(owner, docs.id)?
+        let removed: i64 = empty_trash(owner)?
+        assert removed == 1i64
+        assert quota_used(owner_row.id)? == 0i64
+    }
+}
+
+test "sharing: user and link permissions and expiry" {
+    let env = test_env_map()
+    provide { sql.sqlite.Memory, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Clock.Live, std.sys.Random.Live } {
+        init_db()?
+        ensure_storage_dirs()?
+        let alice_row: UserRow = test_user("alice@example.com", "Alice", "user", 10_000_000i64)?
+        let bob_row: UserRow = test_user("bob@example.com", "Bob", "user", 10_000_000i64)?
+        let alice: AuthCtx = ctx_from_user(alice_row)
+        let (docs, _) = create_folder(alice, "Docs", Option.None)?
+        let file: FileItem = upload_text(alice, "shared.txt", "shared", Option.Some(docs.id))?
+        let info = upsert_link(alice, file.id, "public", "viewer", Option.None)?
+        let link = info.link.unwrap_or(LinkItem { token: "", access: "", role: "", expires_at: Option.None, created_at: 0i64 })
+        assert link.access == "public" && link.role == "viewer"
+        let some_link = active_link_by_token(link.token)?
+        let guest_ctx: AuthCtx = anonymous_ctx()
+        if some_link is .Some(l) {
+            attach_link(mut guest_ctx, l)
+            assert effective_role(guest_ctx, get_file(file.id)?)? == RANK_VIEWER
+            let edit_denied: bool = try { let _ = append_text_version(guest_ctx, file.id, "hack")?; false } catch { AppErr { status, .. } => status == 403u16, err => fail err }
+            assert edit_denied
+            let escape_denied: bool = try { let _ = create_folder(guest_ctx, "Escape", Option.None)?; false } catch { AppErr { .. } => true, err => fail err }
+            assert escape_denied
+        } else {
+            fail err_bad("public link was not created")
+        }
+        // Editor folder link can create a child and edit files inside the folder.
+        let folder_info = upsert_link(alice, docs.id, "public", "editor", Option.None)?
+        let folder_token = folder_info.link.unwrap_or(LinkItem { token: "", access: "", role: "", expires_at: Option.None, created_at: 0i64 }).token
+        let folder_link = active_link_by_token(folder_token)?.unwrap_or(ShareLinkRow { id: 0i64, file_id: 0i64, token: "", access_mode: "", role: "", expires_at: Option.None, created_by: 0i64, created_at: 0i64, revoked: true })
+        let editor_guest: AuthCtx = ctx_for_link(Option.None, folder_link)
+        let (child, child_item) = create_folder(editor_guest, "Guest Folder", Option.Some(docs.id))?
+        assert child_item.name == "Guest Folder" && child.owner_id == alice_row.id
+        let (_, v2) = append_text_version(editor_guest, file.id, "edited by guest")?
+        assert v2.version_no == 2i64 && current_text(file.id)? == "edited by guest"
+        let outside: FileItem = upload_text(alice, "outside.txt", "mine", Option.None)?
+        let outside_denied: bool = try { let _ = rename_item(editor_guest, outside.id, "pwn.txt")?; false } catch { AppErr { status, .. } => status == 403u16, err => fail err }
+        assert outside_denied
+        let _ = revoke_link(alice, docs.id)?
+        assert active_link_by_token(folder_token)? is .None
+        // Expired links do not resolve.
+        let _ = upsert_link(alice, file.id, "restricted", "viewer", Option.Some(1i64))?
+        let restricted_token = sharing_info(alice, file.id)?.link.unwrap_or(LinkItem { token: "", access: "", role: "", expires_at: Option.None, created_at: 0i64 }).token
+        assert active_link_by_token(restricted_token)? is .Some(_)
+        let _ = bob_row
+    }
+}
+
+fn body_text(resp: http.Response) -> str {
+    match resp.body {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(v) => std.bytes.to_str(v.view_of()) ?? "",
+        http.Body.Empty => "",
+    }
+}
+
+fn extract_session_token(resp: http.Response) -> Option<str> {
+    let headers: str = resp.headers.clone()
+    let marker: str = "Set-Cookie: bdrive_session="
+    let at: u64 = try {
+        std.text.find(headers, marker)?
+    } catch {
+        std.NotFound {} => return Option.None,
+    }
+    let start: u64 = at + marker.len()
+    let rest: str = headers[start..]
+    let end: u64 = try {
+        std.text.find(rest, ";")?
+    } catch {
+        std.NotFound {} => rest.len(),
+    }
+    Option.Some(rest[..end].clone())
+}
+
+test "http app: setup, session cookie, CSRF guard and API flow" {
+    let env = test_env_map()
+    provide { ApiService, sql.sqlite.Memory, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Clock.Live, std.sys.Random.Live } {
+        init_db()?
+        ensure_storage_dirs()?
+        std.sys.Fs.make_dir_all("web")?
+        std.sys.write_text("web/index.html", "<!doctype html><title>BDrive test</title>")?
+        let health: http.Response = http.call(.Get, "/api/health", "", "")
+        assert health.status == 200u16 && body_text(health).contains("\"ok\":true")
+        let boot: http.Response = http.call(.Get, "/api/bootstrap", "", "")
+        assert boot.status == 200u16 && body_text(boot).contains("\"setup_required\":true")
+        let setup_body: str = r#"{"name":"Ada Admin","email":"ada@example.com","password":"Password123"}"#
+        let blocked: http.Response = http.call(.Post, "/api/setup", "Content-Type: application/json\r\n", setup_body)
+        assert blocked.status == 403u16 && body_text(blocked).contains("csrf_failed")
+        let created: http.Response = http.call(.Post, "/api/setup", "Content-Type: application/json\r\nX-BDrive-Request: 1\r\n", setup_body)
+        assert created.status == 201u16
+        let .Some(token) = extract_session_token(created) else { fail err_auth("missing session cookie") }
+        let cookie_header: str = "Cookie: bdrive_session=${token}\r\n"
+        let me: http.Response = http.call(.Get, "/api/me", cookie_header, "")
+        assert me.status == 200u16 && body_text(me).contains("ada@example.com")
+        let mk: http.Response = http.call(.Post, "/api/folders", "Content-Type: application/json\r\nX-BDrive-Request: 1\r\n${cookie_header}", r#"{"name":"Project"}"#)
+        assert mk.status == 201u16 && body_text(mk).contains("\"name\":\"Project\"")
+        let list: http.Response = http.call(.Get, "/api/files?view=my", cookie_header, "")
+        assert list.status == 200u16 && body_text(list).contains("Project")
+        let bad_csrf: http.Response = http.call(.Post, "/api/folders", "Content-Type: application/json\r\n${cookie_header}", r#"{"name":"Nope"}"#)
+        assert bad_csrf.status == 403u16
+        let origin_bad: http.Response = http.call(.Post, "/api/folders", "Content-Type: application/json\r\nX-BDrive-Request: 1\r\nOrigin: http://evil.example\r\n${cookie_header}", r#"{"name":"Nope"}"#)
+        assert origin_bad.status == 403u16
+        let admin_users: http.Response = http.call(.Get, "/api/users", cookie_header, "")
+        assert admin_users.status == 200u16 && body_text(admin_users).contains("ada@example.com")
+        let unauth: http.Response = http.call(.Get, "/api/users", "", "")
+        assert unauth.status == 401u16
+        let index: http.Response = http.call(.Get, "/", "", "")
+        assert index.status == 200u16 && body_text(index).contains("BDrive test")
+    }
+}

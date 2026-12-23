@@ -1,0 +1,183 @@
+/// Utilidades de CLI y archivos de configuracion (env) para BDrive.
+namespace bdrive
+
+pub struct CliErr {
+    pub message: str
+}
+
+pub fn cli_err(message: str) -> CliErr {
+    CliErr { message: message.clone() }
+}
+
+pub struct ConfigEntry {
+    pub key: str
+    pub value: str
+}
+
+fn strip_quotes(raw: str) -> str {
+    if raw.len() >= 2u64 {
+        let first: u8 = raw.byte(0u64)
+        let last: u8 = raw.byte(raw.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return raw[1u64..raw.len() - 1u64].clone()
+        }
+    }
+    raw.clone()
+}
+
+fn valid_env_key(key: str) -> bool {
+    if key.len() == 0u64 { return false }
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        let letter: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let digit: bool = b >= '0' && b <= '9'
+        if i == 0u64 && !letter { return false }
+        if !letter && !digit { return false }
+    }
+    true
+}
+
+/// Parsea un archivo env simple (`KEY=VALUE`, comentarios `#`, prefijo `export ` opcional).
+pub fn parse_env_file(path: str) -> Vec<ConfigEntry> needs { std.sys.Fs } fails { CliErr } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail cli_err("Could not read config file: ${path}"),
+        std.Malformed { .. } => fail cli_err("Config file is not valid UTF-8: ${path}"),
+    }
+    let out: Vec<ConfigEntry> = []
+    let lines: Vec<str> = text.lines()
+    let line_no: u64 = 0u64
+    while line_no < lines.len() {
+        let line_index: u64 = line_no + 1u64
+        let line: str = lines[line_no].trim()
+        line_no += 1u64
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        let content: str = if line.starts_with("export ") { line[7u64..].trim().clone() } else { line.clone() }
+        let pair = try {
+            std.text.split_once(content, "=")?
+        } catch {
+            std.NotFound {} => fail cli_err("Invalid config line ${line_index}: missing '='"),
+        }
+        let key: str = pair.before.trim()
+        if !valid_env_key(key) {
+            fail cli_err("Invalid config key at line ${line_index}")
+        }
+        let value: str = strip_quotes(pair.after.trim())
+        out.push(ConfigEntry { key, value })
+    }
+    out
+}
+
+pub fn env_file_value_ok(value: str) -> bool {
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b == '\n' || b == '\r' || b == 0u8 { return false }
+    }
+    true
+}
+
+/// Formatea un valor para el archivo env; valores con espacios o comillas se citan.
+pub fn format_env_value(raw: str) -> str fails { CliErr } {
+    if !env_file_value_ok(raw) { fail cli_err("Config values cannot contain control characters or newlines") }
+    let needs_quote: bool = raw.len() == 0u64 || raw.contains(" ") || raw.contains("\t") || raw.contains("#")
+        || raw.contains("\"") || raw.contains("'")
+    if !needs_quote { return raw.clone() }
+    if raw.contains("\"") { fail cli_err("Config values cannot contain double quotes") }
+    "\"${raw}\""
+}
+
+/// Construye el contenido de un archivo env con encabezado y entradas dadas.
+pub fn env_file_content(header: str, entries: Vec<(str, str)>) -> str fails { CliErr } {
+    let out: str = ""
+    out.push(header)
+    if !header.ends_with("\n") { out.push("\n") }
+    for pair in entries {
+        let (key, value): (str, str) = pair
+        if !valid_env_key(key) { fail cli_err("Invalid config key: ${key}") }
+        out.push(key)
+        out.push("=")
+        out.push(format_env_value(value)?)
+        out.push("\n")
+    }
+    out
+}
+
+/// Escribe un archivo de configuracion en forma atomica, creando el directorio padre si falta.
+pub fn write_config_file(path: str, content: str) needs { std.sys.Fs } fails { CliErr } {
+    let parent_ok: bool = try {
+        let parent: str = std.path.parent(path)?
+        if parent.len() > 0u64 && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        true
+    } catch {
+        std.NotFound {} => true,
+        std.sys.IoError { .. } => fail cli_err("Could not create config directory for ${path}"),
+    }
+    let _ = parent_ok
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail cli_err("Could not write config file: ${path}"),
+    }
+}
+
+pub fn patch_set(patch: std.sys.EnvPatch, key: str, value: str) -> std.sys.EnvPatch fails { CliErr } {
+    let out: std.sys.EnvPatch = patch.clone()
+    try {
+        out = out.set(key, value)?
+    } catch {
+        std.Malformed { .. } => fail cli_err("Invalid configuration value for ${key}"),
+    }
+    out
+}
+
+/// Construye un patch con las entradas del archivo que no esten definidas en el entorno del proceso.
+pub fn file_defaults_patch(entries: Vec<ConfigEntry>) -> std.sys.EnvPatch needs { std.sys.Env } fails { CliErr } {
+    let patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+    for entry in entries {
+        if std.sys.Env.var(entry.key) is .None {
+            patch = patch_set(patch, entry.key, entry.value)?
+        }
+    }
+    patch
+}
+
+pub fn url_starts_https(url: str) -> bool {
+    url.starts_with("https://")
+}
+
+pub fn valid_public_url(raw: str) -> bool {
+    let url: str = raw.trim()
+    let rest: str = if url.starts_with("https://") {
+        url[8u64..].clone()
+    } else if url.starts_with("http://") {
+        url[7u64..].clone()
+    } else {
+        return false
+    }
+    if rest.len() == 0u64 { return false }
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b <= 32u8 { return false }
+    }
+    true
+}
+
+/// Extrae el hostname (sin esquema, path ni puerto) de una URL publica.
+pub fn host_from_url(url: str) -> str {
+    let rest: str = if url.starts_with("https://") {
+        url[8u64..].clone()
+    } else if url.starts_with("http://") {
+        url[7u64..].clone()
+    } else {
+        url.clone()
+    }
+    let slash: u64 = try { std.text.find(rest, "/")? } catch { std.NotFound {} => rest.len() }
+    let authority: str = rest[..slash].clone()
+    let without_user: str = try { std.text.split_once(authority, "@")?.after.clone() } catch { std.NotFound {} => authority.clone() }
+    let colon: u64 = try { std.text.rfind(without_user, ":")? } catch { std.NotFound {} => without_user.len() }
+    if colon > 0u64 && colon < without_user.len() { without_user[..colon].clone() } else { without_user }
+}

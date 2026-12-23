@@ -1,0 +1,141 @@
+/// Folder downloads packaged as a ZIP in a temporary, access-controlled archive file.
+namespace bdrive
+
+@derive(std.Json)
+pub struct ArchiveInfo {
+    pub id: str
+    pub filename: str
+    pub size: i64
+}
+
+@derive(Copy)
+struct ArchiveStats {
+    count: u64
+    total: i64
+}
+
+fn unique_zip_path(archive: zip.Archive, wanted: str) -> str {
+    if archive.find(wanted) is .None { return wanted.clone() }
+    let dot: u64 = try {
+        std.text.rfind(wanted, ".")?
+    } catch {
+        std.NotFound {} => wanted.len(),
+    }
+    let slash: u64 = try {
+        std.text.rfind(wanted, "/")?
+    } catch {
+        std.NotFound {} => 0u64,
+    }
+    let at: u64 = if dot > slash { dot } else { wanted.len() }
+    let stem: str = wanted[..at].clone()
+    let ext: str = wanted[at..].clone()
+    loop (n: u64 = 2u64) {
+        let candidate: str = "${stem} (${n})${ext}"
+        if archive.find(candidate) is .None { break candidate }
+        continue(n + 1u64)
+    }
+}
+
+fn add_folder_entries(ctx: AuthCtx, folder: FileRow, prefix: str, mut archive: zip.Archive, mut stats: ArchiveStats, cache: AccessCache)
+    needs { sql.Db, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError, zip.Error }
+{
+    let kids: Vec<FileRow> = sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files WHERE parent_id = ${folder.id} AND trashed_at IS NULL ORDER BY name COLLATE NOCASE, id".query_as<FileRow>()?
+    for kid in kids {
+        if trashed_effective_cached(kid, cache) { continue }
+        if effective_role_cached(ctx, kid, cache) < RANK_VIEWER { continue }
+        if kid.kind == "folder" {
+            let dir_path: str = unique_zip_path(archive, "${prefix}${kid.name}/")
+            let empty: Vec<u8> = Vec.new<u8>()
+            archive.put(dir_path, empty.view_of(), .Stored)?
+            add_folder_entries(ctx, kid, dir_path, mut archive, mut stats, cache)?
+        } else {
+            if stats.count >= MAX_ARCHIVE_FILES {
+                fail AppErr { status: 413u16, code: "archive_too_large", message: "Folder has too many files to download as one ZIP (limit ${MAX_ARCHIVE_FILES})" }
+            }
+            let size: u64 = kid.size_bytes.to_u64()
+            if size > (MAX_ARCHIVE_BYTES - stats.total.to_u64()) {
+                fail AppErr { status: 413u16, code: "archive_too_large", message: "Folder exceeds the ${MAX_ARCHIVE_BYTES / 1_048_576u64} MB ZIP download limit" }
+            }
+            let .Some(version) = current_version(kid)? else { continue }
+            let (data, _total) = read_blob_range(version.blob_id, 0u64, size)?
+            if data.len() != size {
+                fail AppErr { status: 500u16, code: "missing_content", message: "Stored content is incomplete for ${kid.name}" }
+            }
+            let path: str = unique_zip_path(archive, "${prefix}${kid.name}")
+            archive.put(path, data.view_of(), .Stored)?
+            stats.count += 1u64
+            stats.total += data.len().to_i64()
+        }
+    }
+}
+
+pub fn cleanup_expired_archives() -> () needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let now: i64 = now_ms()
+    let expired: Vec<ArchiveRow> = sql"SELECT id, user_id, link_id, filename, size_bytes, expires_at, created_at FROM archives WHERE expires_at < $now".query_as<ArchiveRow>()?
+    for row in expired {
+        let _ = sql"DELETE FROM archives WHERE id = ${row.id}".exec()?
+        let path: str = archive_path(row.id)
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+pub fn create_folder_archive(ctx: AuthCtx, folder_id: i64) -> ArchiveInfo
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random }
+    fails { sql.Error, AppErr, std.sys.IoError, std.os.Errno, zip.Error }
+{
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    cleanup_expired_archives()?
+    let folder: FileRow = accessible_file(ctx, folder_id, RANK_VIEWER)?
+    if folder.kind != "folder" { fail err_bad("Only folders can be downloaded as ZIP archives") }
+    if trashed_effective(folder)? { fail err_not_found("Folder is in trash") }
+    let archive: zip.Archive = zip.Archive.new()
+    let stats: ArchiveStats = ArchiveStats { count: 0u64, total: 0i64 }
+    let cache: AccessCache = load_access_cache(ctx)?
+    add_folder_entries(ctx, folder, "", mut archive, mut stats, cache)?
+    let bytes: Vec<u8> = zip.Archive.to_bytes(archive)
+    let archive_id: str = random_hex(16u64)?
+    let now: i64 = now_ms()
+    let expires: i64 = now + ARCHIVE_TTL_MS
+    std.sys.Fs.write(archive_path(archive_id), bytes)?
+    let filename: str = "${folder.name}.zip"
+    let link_id: Option<i64> = if ctx.link_id > 0i64 { Option.Some(ctx.link_id) } else { Option.None }
+    let _ = sql"INSERT INTO archives(id, user_id, link_id, filename, size_bytes, expires_at, created_at) VALUES($archive_id, ${ctx.actor_user_id}, $link_id, $filename, ${bytes.len().to_i64()}, $expires, $now)".exec()?
+    ArchiveInfo { id: archive_id, filename, size: bytes.len().to_i64() }
+}
+
+fn archive_for_access(ctx: AuthCtx, archive_id: str) -> ArchiveRow needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    let .Some(row) = sql"SELECT id, user_id, link_id, filename, size_bytes, expires_at, created_at FROM archives WHERE id = $archive_id".query_opt<ArchiveRow>()? else {
+        fail err_not_found("Download not found or expired")
+    }
+    let allowed: bool = match row.user_id {
+        .Some(uid) => ctx.user_id == uid,
+        .None => ctx.link_id > 0i64 && row.link_id is .Some(lid) && ctx.link_id == lid,
+    }
+    if !allowed { fail err_not_found("Download not found or expired") }
+    if row.expires_at <= now_ms() { fail err_not_found("Download not found or expired") }
+    row
+}
+
+pub fn archive_info(ctx: AuthCtx, archive_id: str) -> ArchiveInfo needs { sql.Db, std.sys.Clock } fails { sql.Error, AppErr } {
+    let row: ArchiveRow = archive_for_access(ctx, archive_id)?
+    ArchiveInfo { id: row.id, filename: row.filename, size: row.size_bytes }
+}
+
+/// Reads a bounded window of an archive file. Returns bytes and total archive size.
+pub fn read_archive_range(ctx: AuthCtx, archive_id: str, offset: u64, len: u64) -> (ArchiveRow, Vec<u8>, u64)
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError }
+{
+    let row: ArchiveRow = archive_for_access(ctx, archive_id)?
+    let fd: std.os.Fd = std.sys.Fs.open(archive_path(archive_id), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let total: u64 = std.sys.Fs.size(fd)?
+    if offset >= total || len == 0u64 { return (row, Vec.new<u8>(), total) }
+    let avail: u64 = total - offset
+    let want: u64 = if len < avail { len } else { avail }
+    let bytes: Vec<u8> = std.sys.Fs.read_exact_at(fd, offset, want)?
+    (row, bytes, total)
+}

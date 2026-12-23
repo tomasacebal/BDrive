@@ -1,0 +1,202 @@
+/// Configuracion de transferencias y perfiles de despliegue (estandar / Cloudflare Tunnel).
+namespace bdrive
+
+pub const MIN_UPLOAD_CHUNK_BYTES: i64 = 65_536i64
+pub const MAX_UPLOAD_CHUNK_BYTES: i64 = 4_194_304i64
+pub const CLOUDFLARE_REQUEST_LIMIT_BYTES: i64 = 104_857_600i64
+const STANDARD_CHUNK_BYTES: i64 = 786_432i64
+const CLOUDFLARE_CHUNK_BYTES: i64 = 524_288i64
+const MIN_REQUEST_BODY_BYTES: i64 = 65_536i64
+const MAX_REQUEST_BODY_BYTES: i64 = 16_777_216i64
+
+@derive(std.Json)
+pub struct SettingsResp {
+    pub can_manage: bool
+    pub deployment_mode: str
+    pub upload_chunk_bytes: i64
+    pub min_upload_chunk_bytes: i64
+    pub max_upload_chunk_bytes: i64
+    pub upload_parallelism: i64
+    pub upload_retry_attempts: i64
+    pub upload_retry_base_ms: i64
+    pub upload_retry_max_ms: i64
+    pub download_chunk_bytes: i64
+    pub server_max_request_bytes: i64
+    pub cloudflare_request_limit_bytes: i64
+    pub upload_ttl_seconds: i64
+    pub resume_enabled: bool
+    pub checksum_algorithm: str
+    pub public_url: str
+    pub tunnel_mode: str
+}
+
+@derive(std.Json)
+pub struct SettingsPatchReq {
+    pub deployment_mode: Option<str> = Option.None
+    pub upload_chunk_bytes: Option<i64> = Option.None
+    pub upload_parallelism: Option<i64> = Option.None
+    pub upload_retry_attempts: Option<i64> = Option.None
+    pub upload_retry_base_ms: Option<i64> = Option.None
+    pub upload_retry_max_ms: Option<i64> = Option.None
+}
+
+@derive(sql.Row)
+struct SettingRow {
+    key: str
+    value: str
+}
+
+fn parse_env_i64(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    let raw: str = env_or(name, "")
+    if raw.len() == 0u64 { return fallback }
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow {} => fallback,
+    }
+}
+
+/// Limite de cuerpo HTTP aceptado por el servidor (debe coincidir con http.Config.max_body).
+pub fn server_max_request_bytes() -> i64 needs { std.sys.Env } {
+    let raw: i64 = parse_env_i64("BDRIVE_MAX_REQUEST_BYTES", 1_048_576i64)
+    if raw < MIN_REQUEST_BODY_BYTES { MIN_REQUEST_BODY_BYTES } else if raw > MAX_REQUEST_BODY_BYTES { MAX_REQUEST_BODY_BYTES } else { raw }
+}
+
+pub fn max_upload_chunk_bytes() -> i64 needs { std.sys.Env } {
+    let limit: i64 = server_max_request_bytes()
+    if limit < MAX_UPLOAD_CHUNK_BYTES { limit } else { MAX_UPLOAD_CHUNK_BYTES }
+}
+
+fn default_mode() -> str needs { std.sys.Env } {
+    let raw: str = env_or("BDRIVE_DEPLOYMENT_MODE", "standard").lower()
+    if raw == "cloudflare" || raw == "cloudflare_tunnel" || raw == "tunnel" { "cloudflare" } else { "standard" }
+}
+
+fn mode_chunk_bytes(mode: str) -> i64 needs { std.sys.Env } {
+    if mode == "cloudflare" {
+        let cap: i64 = max_upload_chunk_bytes()
+        if CLOUDFLARE_CHUNK_BYTES > cap { cap } else { CLOUDFLARE_CHUNK_BYTES }
+    } else {
+        let cap: i64 = max_upload_chunk_bytes()
+        if STANDARD_CHUNK_BYTES > cap { cap } else { STANDARD_CHUNK_BYTES }
+    }
+}
+
+fn mode_parallelism(mode: str) -> i64 { if mode == "cloudflare" { 4i64 } else { 2i64 } }
+fn mode_retry_attempts(mode: str) -> i64 { if mode == "cloudflare" { 5i64 } else { 3i64 } }
+fn mode_retry_base(mode: str) -> i64 { if mode == "cloudflare" { 500i64 } else { 300i64 } }
+fn mode_retry_max(mode: str) -> i64 { if mode == "cloudflare" { 8_000i64 } else { 4_000i64 } }
+
+fn settings_map() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new<str, str>()
+    let rows: Vec<SettingRow> = sql"SELECT key, value FROM settings".query_as<SettingRow>()?
+    for row in move rows {
+        out.insert(row.key, row.value)
+    }
+    out
+}
+
+fn map_i64(values: Map<str, str>, key: str, fallback: i64) -> i64 {
+    match values.get_view_str(key) {
+        .Some(raw) => try { std.num.parse_i64(raw.clone())? } catch { _ => fallback },
+        .None => fallback,
+    }
+}
+
+/// Devuelve la configuracion efectiva (tabla settings + variables de entorno + defaults).
+pub fn load_settings(can_manage: bool) -> SettingsResp needs { sql.Db, std.sys.Env } fails { sql.Error } {
+    let values: Map<str, str> = settings_map()?
+    let fallback_mode: str = default_mode()
+    let mode: str = match values.get_view_str("deployment_mode") {
+        .Some(raw) => if raw.clone() == "cloudflare" { "cloudflare" } else { "standard" },
+        .None => fallback_mode,
+    }
+    let cap: i64 = max_upload_chunk_bytes()
+    let mut_chunk: i64 = map_i64(values, "upload_chunk_bytes", mode_chunk_bytes(mode))
+    if mut_chunk < MIN_UPLOAD_CHUNK_BYTES { mut_chunk = MIN_UPLOAD_CHUNK_BYTES }
+    if mut_chunk > cap { mut_chunk = cap }
+    let parallelism: i64 = clamp_i64(map_i64(values, "upload_parallelism", mode_parallelism(mode)), 1i64, 8i64)
+    let retries: i64 = clamp_i64(map_i64(values, "upload_retry_attempts", mode_retry_attempts(mode)), 0i64, 10i64)
+    let base_ms: i64 = clamp_i64(map_i64(values, "upload_retry_base_ms", mode_retry_base(mode)), 100i64, 5_000i64)
+    let mut_max_ms: i64 = clamp_i64(map_i64(values, "upload_retry_max_ms", mode_retry_max(mode)), 100i64, 60_000i64)
+    if mut_max_ms < base_ms { mut_max_ms = base_ms }
+    SettingsResp {
+        can_manage,
+        deployment_mode: mode.clone(),
+        upload_chunk_bytes: mut_chunk,
+        min_upload_chunk_bytes: MIN_UPLOAD_CHUNK_BYTES,
+        max_upload_chunk_bytes: cap,
+        upload_parallelism: parallelism,
+        upload_retry_attempts: retries,
+        upload_retry_base_ms: base_ms,
+        upload_retry_max_ms: mut_max_ms,
+        download_chunk_bytes: CHUNK_DOWNLOAD_BYTES.to_i64(),
+        server_max_request_bytes: server_max_request_bytes(),
+        cloudflare_request_limit_bytes: CLOUDFLARE_REQUEST_LIMIT_BYTES,
+        upload_ttl_seconds: UPLOAD_TTL_MS / 1_000i64,
+        resume_enabled: true,
+        checksum_algorithm: "sha256",
+        public_url: env_or("BDRIVE_PUBLIC_URL", ""),
+        tunnel_mode: {
+            let configured: str = env_or("BDRIVE_TUNNEL_MODE", "").lower()
+            if configured == "cloudflare" { "cloudflare" }
+            else if configured == "none" || configured.len() > 0u64 { "none" }
+            else if mode == "cloudflare" { "cloudflare" }
+            else { "none" }
+        },
+    }
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+fn save_setting(key: str, value: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: i64 = now_ms()
+    let _ = sql"INSERT INTO settings(key, value, updated_at) VALUES($key, $value, $now) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at".exec()?
+}
+
+/// Aplica un PATCH administrativo. Un cambio de modo sin overrides usa los defaults del perfil.
+pub fn update_settings(ctx: AuthCtx, input: SettingsPatchReq) -> SettingsResp
+    needs { sql.Db, std.sys.Env, std.sys.Clock }
+    fails { sql.Error, AppErr }
+{
+    require_admin(ctx)?
+    let current: SettingsResp = load_settings(true)?
+    let next_mode: str = match input.deployment_mode {
+        .Some(raw) => {
+            let m: str = raw.trim().lower()
+            if m != "standard" && m != "cloudflare" { fail err_bad("Deployment mode must be standard or cloudflare") }
+            m
+        },
+        .None => current.deployment_mode.clone(),
+    }
+    let mode_changed: bool = next_mode != current.deployment_mode
+    let cap: i64 = max_upload_chunk_bytes()
+    let next_chunk: i64 = match input.upload_chunk_bytes {
+        .Some(v) => v,
+        .None => if mode_changed { mode_chunk_bytes(next_mode) } else { current.upload_chunk_bytes },
+    }
+    if next_chunk < MIN_UPLOAD_CHUNK_BYTES || next_chunk > cap {
+        fail err_bad("Upload chunk size must be between ${MIN_UPLOAD_CHUNK_BYTES} and ${cap} bytes")
+    }
+    let next_parallelism: i64 = match input.upload_parallelism { .Some(v) => v, .None => if mode_changed { mode_parallelism(next_mode) } else { current.upload_parallelism } }
+    if next_parallelism < 1i64 || next_parallelism > 8i64 { fail err_bad("Upload parallelism must be between 1 and 8") }
+    let next_retries: i64 = match input.upload_retry_attempts { .Some(v) => v, .None => if mode_changed { mode_retry_attempts(next_mode) } else { current.upload_retry_attempts } }
+    if next_retries < 0i64 || next_retries > 10i64 { fail err_bad("Upload retry attempts must be between 0 and 10") }
+    let next_base: i64 = match input.upload_retry_base_ms { .Some(v) => v, .None => if mode_changed { mode_retry_base(next_mode) } else { current.upload_retry_base_ms } }
+    if next_base < 100i64 || next_base > 5_000i64 { fail err_bad("Upload retry base delay must be between 100 and 5000 ms") }
+    let next_max: i64 = match input.upload_retry_max_ms { .Some(v) => v, .None => if mode_changed { mode_retry_max(next_mode) } else { current.upload_retry_max_ms } }
+    if next_max < next_base || next_max > 60_000i64 { fail err_bad("Upload retry max delay must be >= base delay and <= 60000 ms") }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let tid: u64 = tx.id()
+        provide { sql.InTx(tid) } {
+            save_setting("deployment_mode", next_mode.clone())?
+            save_setting("upload_chunk_bytes", "${next_chunk}")?
+            save_setting("upload_parallelism", "${next_parallelism}")?
+            save_setting("upload_retry_attempts", "${next_retries}")?
+            save_setting("upload_retry_base_ms", "${next_base}")?
+            save_setting("upload_retry_max_ms", "${next_max}")?
+        }
+    })?
+    load_settings(true)?
+}

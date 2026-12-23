@@ -1,0 +1,434 @@
+/// Persistent schema, row models and small shared data-access helpers.
+namespace bdrive
+
+const SCHEMA_SQL: str = r#"
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    quota_bytes INTEGER NOT NULL DEFAULT 16106127360,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_login_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    ip TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    parent_id INTEGER REFERENCES files(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    current_version_id INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    trashed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_files_parent ON files(parent_id);
+CREATE INDEX IF NOT EXISTS idx_files_parent_active ON files(parent_id, trashed_at, name);
+CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner_id);
+CREATE INDEX IF NOT EXISTS idx_files_owner_root ON files(owner_id, parent_id, trashed_at);
+CREATE INDEX IF NOT EXISTS idx_files_trashed ON files(trashed_at);
+CREATE TABLE IF NOT EXISTS file_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    version_no INTEGER NOT NULL,
+    blob_id TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    checksum TEXT NOT NULL,
+    mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+    created_at INTEGER NOT NULL,
+    created_by INTEGER,
+    created_by_name TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_versions_file ON file_versions(file_id);
+CREATE INDEX IF NOT EXISTS idx_versions_file_no ON file_versions(file_id, version_no);
+CREATE TABLE IF NOT EXISTS shares (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    created_by INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(file_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_shares_user ON shares(user_id);
+CREATE INDEX IF NOT EXISTS idx_shares_file ON shares(file_id);
+CREATE TABLE IF NOT EXISTS share_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL UNIQUE REFERENCES files(id) ON DELETE CASCADE,
+    token TEXT NOT NULL UNIQUE,
+    access_mode TEXT NOT NULL,
+    role TEXT NOT NULL,
+    expires_at INTEGER,
+    created_by INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_links_token ON share_links(token);
+CREATE TABLE IF NOT EXISTS stars (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, file_id)
+);
+CREATE TABLE IF NOT EXISTS recents (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    accessed_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, file_id)
+);
+CREATE TABLE IF NOT EXISTS activities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER,
+    actor_user_id INTEGER,
+    actor_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activities_file ON activities(file_id);
+CREATE INDEX IF NOT EXISTS idx_activities_created ON activities(created_at);
+CREATE TABLE IF NOT EXISTS upload_sessions (
+    id TEXT PRIMARY KEY,
+    owner_id INTEGER NOT NULL,
+    actor_user_id INTEGER,
+    actor_name TEXT NOT NULL,
+    link_id INTEGER,
+    file_id INTEGER,
+    parent_id INTEGER,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    declared_size INTEGER NOT NULL,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    blob_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    chunk_size INTEGER NOT NULL DEFAULT 786432,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    client_key TEXT NOT NULL DEFAULT '',
+    completed_at INTEGER,
+    completed_file_id INTEGER,
+    completed_version_no INTEGER,
+    checksum TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_uploads_expires ON upload_sessions(expires_at);
+CREATE TABLE IF NOT EXISTS upload_chunks (
+    upload_id TEXT NOT NULL REFERENCES upload_sessions(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    offset_bytes INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    checksum TEXT NOT NULL DEFAULT '',
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (upload_id, chunk_index)
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS archives (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER,
+    link_id INTEGER,
+    filename TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_archives_expires ON archives(expires_at);
+CREATE TABLE IF NOT EXISTS login_attempts (
+    key TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL,
+    first_at INTEGER NOT NULL,
+    locked_until INTEGER NOT NULL DEFAULT 0
+);
+"#
+
+@derive(sql.Row)
+pub struct UserRow {
+    id: i64
+    email: str
+    name: str
+    password_hash: str
+    role: str
+    quota_bytes: i64
+    disabled: bool
+    created_at: i64
+    updated_at: i64
+    last_login_at: Option<i64>
+}
+
+@derive(Copy, sql.Row)
+pub struct IdRow {
+    id: i64
+}
+
+@derive(Copy, sql.Row)
+pub struct CountRow {
+    n: i64
+}
+
+@derive(sql.Row)
+pub struct FileRow {
+    id: i64
+    owner_id: i64
+    parent_id: Option<i64>
+    name: str
+    kind: str
+    mime: str
+    size_bytes: i64
+    current_version_id: i64
+    created_at: i64
+    updated_at: i64
+    trashed_at: Option<i64>
+}
+
+@derive(sql.Row)
+pub struct VersionRow {
+    id: i64
+    file_id: i64
+    version_no: i64
+    blob_id: str
+    size_bytes: i64
+    checksum: str
+    mime: str
+    created_at: i64
+    created_by: Option<i64>
+    created_by_name: str
+}
+
+@derive(sql.Row)
+pub struct ShareRow {
+    id: i64
+    file_id: i64
+    user_id: i64
+    role: str
+    created_by: i64
+    created_at: i64
+}
+
+@derive(sql.Row)
+pub struct ShareUserRow {
+    id: i64
+    file_id: i64
+    user_id: i64
+    role: str
+    created_by: i64
+    created_at: i64
+    user_name: str
+    user_email: str
+}
+
+@derive(sql.Row)
+pub struct ShareLinkRow {
+    id: i64
+    file_id: i64
+    token: str
+    access_mode: str
+    role: str
+    expires_at: Option<i64>
+    created_by: i64
+    created_at: i64
+    revoked: bool
+}
+
+@derive(sql.Row)
+pub struct ActivityRow {
+    id: i64
+    file_id: Option<i64>
+    actor_user_id: Option<i64>
+    actor_name: str
+    action: str
+    detail: str
+    created_at: i64
+}
+
+@derive(sql.Row)
+pub struct SessionRow {
+    id: i64
+    user_id: i64
+    token_hash: str
+    created_at: i64
+    expires_at: i64
+    last_seen_at: i64
+    ip: str
+    user_agent: str
+}
+
+@derive(sql.Row)
+pub struct UploadRow {
+    id: str
+    owner_id: i64
+    actor_user_id: Option<i64>
+    actor_name: str
+    link_id: Option<i64>
+    file_id: Option<i64>
+    parent_id: Option<i64>
+    name: str
+    mime: str
+    declared_size: i64
+    received_bytes: i64
+    blob_id: str
+    expires_at: i64
+    created_at: i64
+    chunk_size: i64
+    chunk_count: i64
+    client_key: str
+    completed_at: Option<i64>
+    completed_file_id: Option<i64>
+    completed_version_no: Option<i64>
+    checksum: str
+}
+
+@derive(sql.Row)
+pub struct UploadChunkRow {
+    chunk_index: i64
+    offset_bytes: i64
+    size_bytes: i64
+    checksum: str
+}
+
+@derive(sql.Row)
+struct TableColumnRow {
+    name: str
+}
+
+@derive(sql.Row)
+pub struct ArchiveRow {
+    id: str
+    user_id: Option<i64>
+    link_id: Option<i64>
+    filename: str
+    size_bytes: i64
+    expires_at: i64
+    created_at: i64
+}
+
+@derive(sql.Row)
+pub struct AttemptRow {
+    key: str
+    failures: i64
+    first_at: i64
+    locked_until: i64
+}
+
+@derive(Copy, sql.Row)
+pub struct StarRow {
+    file_id: i64
+}
+
+fn table_has_column(table: str, column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let sql_text: str = "PRAGMA table_info(${table})"
+    let rows: Vec<TableColumnRow> = sql.query_as<TableColumnRow>(sql_text, [])?
+    for row in rows {
+        if row.name == column { return true }
+    }
+    false
+}
+
+fn add_column_if_missing(table: str, column: str, definition: str) -> () needs { sql.Db } fails { sql.Error } {
+    if table_has_column(table, column)? { return }
+    sql.exec_script("ALTER TABLE ${table} ADD COLUMN ${column} ${definition}")?
+}
+
+pub fn init_db() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA_SQL)?
+    add_column_if_missing("upload_sessions", "chunk_size", "INTEGER NOT NULL DEFAULT 786432")?
+    add_column_if_missing("upload_sessions", "chunk_count", "INTEGER NOT NULL DEFAULT 0")?
+    add_column_if_missing("upload_sessions", "client_key", "TEXT NOT NULL DEFAULT ''")?
+    add_column_if_missing("upload_sessions", "completed_at", "INTEGER")?
+    add_column_if_missing("upload_sessions", "completed_file_id", "INTEGER")?
+    add_column_if_missing("upload_sessions", "completed_version_no", "INTEGER")?
+    add_column_if_missing("upload_sessions", "checksum", "TEXT NOT NULL DEFAULT ''")?
+    sql.exec_script("CREATE INDEX IF NOT EXISTS idx_files_parent_active ON files(parent_id, trashed_at, name); CREATE INDEX IF NOT EXISTS idx_files_owner_root ON files(owner_id, parent_id, trashed_at); CREATE INDEX IF NOT EXISTS idx_versions_file_no ON file_versions(file_id, version_no); CREATE INDEX IF NOT EXISTS idx_uploads_client ON upload_sessions(owner_id, client_key);")?
+}
+
+pub fn user_by_id(id: i64) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, email, name, password_hash, role, quota_bytes, disabled, created_at, updated_at, last_login_at FROM users WHERE id = $id".query_opt<UserRow>()?
+}
+
+pub fn user_by_email(email: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, email, name, password_hash, role, quota_bytes, disabled, created_at, updated_at, last_login_at FROM users WHERE email = $email".query_opt<UserRow>()?
+}
+
+pub fn user_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
+}
+
+pub fn file_by_id(id: i64) -> Option<FileRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, owner_id, parent_id, name, kind, mime, size_bytes, current_version_id, created_at, updated_at, trashed_at FROM files WHERE id = $id".query_opt<FileRow>()?
+}
+
+pub fn version_by_id(id: i64) -> Option<VersionRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, file_id, version_no, blob_id, size_bytes, checksum, mime, created_at, created_by, created_by_name FROM file_versions WHERE id = $id".query_opt<VersionRow>()?
+}
+
+pub fn current_version(file: FileRow) -> Option<VersionRow> needs { sql.Db } fails { sql.Error } {
+    if file.current_version_id == 0i64 { return .None }
+    version_by_id(file.current_version_id)?
+}
+
+pub fn versions_of(file_id: i64) -> Vec<VersionRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, file_id, version_no, blob_id, size_bytes, checksum, mime, created_at, created_by, created_by_name FROM file_versions WHERE file_id = $file_id ORDER BY version_no DESC".query_as<VersionRow>()?
+}
+
+pub fn quota_used(owner_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COALESCE(SUM(v.size_bytes), 0) AS n FROM file_versions v JOIN files f ON f.id = v.file_id WHERE f.owner_id = $owner_id".scalar<i64>()?
+}
+
+pub fn is_starred(user_id: i64, file_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT COUNT(*) AS n FROM stars WHERE user_id = $user_id AND file_id = $file_id".scalar<i64>()?
+    row > 0i64
+}
+
+pub fn activity_for_file(file_id: i64, limit: i64) -> Vec<ActivityRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, file_id, actor_user_id, actor_name, action, detail, created_at FROM activities WHERE file_id = $file_id ORDER BY created_at DESC, id DESC LIMIT $limit".query_as<ActivityRow>()?
+}
+
+pub fn log_activity(actor_user_id: Option<i64>, actor_name: str, file_id: Option<i64>, action: str, detail: str) -> ()
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error }
+{
+    let at: i64 = now_ms()
+    let _ = sql"INSERT INTO activities(file_id, actor_user_id, actor_name, action, detail, created_at) VALUES($file_id, $actor_user_id, $actor_name, $action, $detail, $at)".exec()?
+}
+
+pub fn touch_recent(user_id: i64, file_id: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at: i64 = now_ms()
+    let _ = sql"INSERT INTO recents(user_id, file_id, accessed_at) VALUES($user_id, $file_id, $at) ON CONFLICT(user_id, file_id) DO UPDATE SET accessed_at = excluded.accessed_at".exec()?
+}
+
+test "schema initializes and users round-trip" {
+    provide { sql.sqlite.Memory } {
+        init_db()?
+        let before: i64 = user_count()?
+        assert before == 0i64
+        let at: i64 = 1_700_000_000_000i64
+        let email: str = "ada@example.com"
+        let name: str = "Ada"
+        let hash: str = "hash"
+        let role: str = "admin"
+        let quota: i64 = 1024i64
+        let id: i64 = sql"INSERT INTO users(email, name, password_hash, role, quota_bytes, disabled, created_at, updated_at) VALUES($email, $name, $hash, $role, $quota, 0, $at, $at) RETURNING id".returning_one<IdRow>()?.id
+        let u: UserRow = user_by_email("ada@example.com")?.unwrap_or(UserRow { id: 0i64, email: "", name: "", password_hash: "", role: "", quota_bytes: 0i64, disabled: false, created_at: 0i64, updated_at: 0i64, last_login_at: .None })
+        assert id == 1i64 && u.name == "Ada" && u.role == "admin" && !u.disabled
+        assert user_count()? == 1i64
+        assert quota_used(id)? == 0i64
+    }
+}

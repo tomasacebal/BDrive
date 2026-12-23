@@ -1,0 +1,41 @@
+/// Pruebas nativas del parser de configuracion y validacion de flags del CLI.
+namespace bdrive
+
+test "config file parser, formatter and URL helpers" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("cli.env", "# comment\nexport BDRIVE_PORT=9090\nBDRIVE_NAME=\"CLI Admin\"\nBDRIVE_URL='https://drive.example.com'\n")?
+        let entries = parse_env_file("cli.env")?
+        assert entries.len() == 3u64
+        assert entries[0u64].key == "BDRIVE_PORT" && entries[0u64].value == "9090"
+        assert entries[1u64].value == "CLI Admin"
+        assert entries[2u64].value == "https://drive.example.com"
+        let content = env_file_content("# header\n", [("A", "1"), ("B", "hello world")])?
+        assert content.contains("A=1\n") && content.contains("B=\"hello world\"\n")
+        assert host_from_url("https://drive.example.com:443/path") == "drive.example.com"
+        assert host_from_url("http://127.0.0.1:8080") == "127.0.0.1"
+        assert valid_public_url("https://drive.example.com") && valid_public_url("http://127.0.0.1:9000")
+        assert !valid_public_url("ftp://drive.example.com") && !valid_public_url("https://bad url")
+        let missing: bool = try { let _ = parse_env_file("missing.env")?; false } catch { CliErr { .. } => true }
+        assert missing
+    }
+}
+
+test "setup flags parse defaults, tunnel modes and validation errors" {
+    let opts = parse_setup_args(["--port", "9090", "--tunnel", "cloudflare", "--url", "https://drive.example.com", "--name", "CLI Admin", "--email", "Admin@Example.com"])?
+    assert opts.port == 9090u16 && opts.tunnel == "cloudflare" && opts.public_url == "https://drive.example.com"
+    assert opts.email == "admin@example.com" && opts.password is .None && !opts.json
+    let aliyes = parse_setup_args(["--tunnel", "yes", "--url", "https://drive.example.com", "--json"])?
+    assert aliyes.tunnel == "cloudflare" && aliyes.json
+    let nonetunnel = parse_setup_args(["--no-tunnel", "--port=9000"])?
+    assert nonetunnel.tunnel == "none" && nonetunnel.port == 9000u16 && nonetunnel.public_url == "http://127.0.0.1:9000"
+    let bad_tunnel: bool = try { let _ = parse_setup_args(["--tunnel", "nope"])?; false } catch { CliErr { .. } => true }
+    assert bad_tunnel
+    let bad_host: bool = try { let _ = parse_setup_args(["--host", "10.0.0.5"])?; false } catch { CliErr { .. } => true }
+    assert bad_host
+    let bad_port: bool = try { let _ = parse_setup_args(["--port", "70000"])?; false } catch { CliErr { .. } => true }
+    assert bad_port
+    let bad_cf: bool = try { let _ = parse_setup_args(["--tunnel", "cloudflare"])?; false } catch { CliErr { .. } => true }
+    assert bad_cf
+    let bad_serve: bool = try { let _ = parse_serve_args(["--bogus"])?; false } catch { CliErr { .. } => true }
+    assert bad_serve
+}

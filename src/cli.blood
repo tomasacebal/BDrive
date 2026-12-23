@@ -1,0 +1,71 @@
+/// Entry point CLI de BDrive: `serve` (por defecto), `setup`, `help` y `version`.
+namespace bdrive
+
+pub fn cli_help_text() -> str {
+    r#"BDrive - self-hosted cloud storage built with Blood
+
+Usage:
+  bdrive [serve] [options]     Start the server (default command)
+  bdrive setup [options]       Configure server, tunnel, env file and first admin
+  bdrive help                  Show this help
+  bdrive version               Show version
+
+Serve options:
+  --config <file>              Load configuration from env file (default: BDRIVE_ENV_FILE or ./bdrive.env)
+  --no-config                  Ignore config files and BDRIVE_ENV_FILE
+  --port <1-65535>             Override listen port
+  --host <addr>                Override bind host (127.0.0.1 or 0.0.0.0)
+  --data-dir <dir>             Override data directory
+  --web-dir <dir>              Override web assets directory
+
+Setup options:
+  --port <1-65535>             Listen port (default: 8080)
+  --host <addr>                Bind host (default: 127.0.0.1)
+  --data-dir <dir>             Data directory (default: data)
+  --web-dir <dir>              Web assets directory containing index.html (default: web)
+  --url <url>                  Public URL, e.g. https://drive.example.com
+  --tunnel <cloudflare|none>   Enable Cloudflare Tunnel mode or standard mode (default: none)
+  --cloudflare-tunnel          Shorthand for --tunnel cloudflare
+  --no-tunnel                  Shorthand for --tunnel none
+  --email <address>            First administrator email (default: admin@example.com)
+  --name <name>                First administrator display name (default: Administrator)
+  --password <value>           Admin password (default: strong random password, shown once)
+  --env-file <file>            Output env file (default: bdrive.env)
+  --cloudflared-config <file>  Output Cloudflare ingress file (default: cloudflared-config.yml)
+  --force                      Overwrite existing env/cloudflared config files
+  --json                       Print machine-readable setup result (includes generated password)
+
+Examples:
+  bdrive setup --port 8080 --url https://drive.example.com --tunnel cloudflare
+  bdrive setup --port 9000 --tunnel none --email admin@example.org
+  bdrive serve --config bdrive.env
+  BDRIVE_ENV_FILE=./bdrive.env bdrive
+"#
+}
+
+fn has_help_flag(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--help" || arg == "-h" { return true }
+    }
+    false
+}
+
+pub fn cli_main(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll }
+{
+    if has_help_flag(args) || (args.len() > 0u64 && args[0] == "help") {
+        let _ = print_stdout("${cli_help_text()}\n")
+        return 0u8
+    }
+    if args.len() > 0u64 && (args[0] == "version" || args[0] == "--version" || args[0] == "-V") {
+        let _ = print_stdout("bdrive 0.1.0 (Blood native)\n")
+        return 0u8
+    }
+    if args.len() == 0u64 { return run_serve(Vec.new<str>()) }
+    let cmd: str = args[0].clone()
+    let rest: Vec<str> = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { Vec.new<str>() }
+    if cmd == "setup" { return run_setup(rest) }
+    if cmd == "serve" || cmd.starts_with("-") { return run_serve(if cmd == "serve" { rest } else { args }) }
+    std.sys.Stdio.eprintln("BDrive: unknown command '${cmd}'\n\n${cli_help_text()}")
+    1u8
+}

@@ -1,0 +1,273 @@
+/// Sesiones de upload reanudables: staging, estado de chunks, init idempotente y limpieza.
+namespace bdrive
+
+@derive(std.Json)
+pub struct UploadInitResponse {
+    pub upload_id: str
+    pub chunk_size: u64
+    pub chunk_count: i64
+    pub received: i64
+    pub declared_size: i64
+    pub expires_at: i64
+    pub resumed: bool
+    pub completed: bool
+}
+
+@derive(std.Json)
+pub struct UploadStatusResponse {
+    pub upload_id: str
+    pub name: str
+    pub parent_id: Option<i64>
+    pub file_id: Option<i64>
+    pub chunk_size: i64
+    pub chunk_count: i64
+    pub declared_size: i64
+    pub received: i64
+    pub uploaded_chunks: Vec<i64>
+    pub expires_at: i64
+    pub completed: bool
+    pub completed_file_id: Option<i64>
+    pub completed_version_no: Option<i64>
+    pub checksum: str
+}
+
+pub fn upload_by_id(upload_id: str) -> Option<UploadRow> needs { sql.Db } fails { sql.Error } {
+    if upload_id.len() < 16u64 || upload_id.len() > 128u64 { return .None }
+    sql"SELECT id, owner_id, actor_user_id, actor_name, link_id, file_id, parent_id, name, mime, declared_size, received_bytes, blob_id, expires_at, created_at, chunk_size, chunk_count, client_key, completed_at, completed_file_id, completed_version_no, checksum FROM upload_sessions WHERE id = $upload_id".query_opt<UploadRow>()?
+}
+
+pub fn upload_belongs(ctx: AuthCtx, session: UploadRow) -> bool {
+    match session.actor_user_id {
+        .Some(uid) => ctx.user_id == uid,
+        .None => ctx.link_id > 0i64 && session.link_id is .Some(lid) && ctx.link_id == lid,
+    }
+}
+
+pub fn discard_upload(session: UploadRow) -> () needs { sql.Db, std.sys.Fs, std.sys.Env } fails { sql.Error, std.sys.IoError } {
+    let _ = sql"DELETE FROM upload_sessions WHERE id = ${session.id}".exec()?
+    if session.completed_at is .None {
+        delete_blob(session.blob_id)?
+    }
+}
+
+/// Elimina sesiones vencidas y sus blobs de staging; nunca borra blobs ya promovidos a version.
+pub fn cleanup_expired_uploads() -> () needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let now: i64 = now_ms()
+    let expired: Vec<UploadRow> = sql"SELECT id, owner_id, actor_user_id, actor_name, link_id, file_id, parent_id, name, mime, declared_size, received_bytes, blob_id, expires_at, created_at, chunk_size, chunk_count, client_key, completed_at, completed_file_id, completed_version_no, checksum FROM upload_sessions WHERE expires_at < $now".query_as<UploadRow>()?
+    for session in expired {
+        discard_upload(session)?
+    }
+}
+
+fn response_from_session(session: UploadRow, resumed: bool) -> UploadInitResponse {
+    UploadInitResponse {
+        upload_id: session.id.clone(),
+        chunk_size: session.chunk_size.to_u64(),
+        chunk_count: session.chunk_count,
+        received: session.received_bytes,
+        declared_size: session.declared_size,
+        expires_at: session.expires_at,
+        resumed,
+        completed: session.completed_at is .Some(_),
+    }
+}
+
+fn find_idempotent_session(ctx: AuthCtx, client_key: str) -> Option<UploadRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if client_key.len() == 0u64 || client_key.len() > 128u64 { return .None }
+    let now: i64 = now_ms()
+    if ctx.user_id > 0i64 {
+        return sql"SELECT id, owner_id, actor_user_id, actor_name, link_id, file_id, parent_id, name, mime, declared_size, received_bytes, blob_id, expires_at, created_at, chunk_size, chunk_count, client_key, completed_at, completed_file_id, completed_version_no, checksum FROM upload_sessions WHERE client_key = $client_key AND expires_at > $now AND actor_user_id = ${ctx.actor_user_id} LIMIT 1".query_opt<UploadRow>()?
+    }
+    if ctx.link_id > 0i64 {
+        return sql"SELECT id, owner_id, actor_user_id, actor_name, link_id, file_id, parent_id, name, mime, declared_size, received_bytes, blob_id, expires_at, created_at, chunk_size, chunk_count, client_key, completed_at, completed_file_id, completed_version_no, checksum FROM upload_sessions WHERE client_key = $client_key AND expires_at > $now AND actor_user_id IS NULL AND link_id = ${ctx.link_id} LIMIT 1".query_opt<UploadRow>()?
+    }
+    .None
+}
+
+fn clean_checksum_opt(raw_opt: Option<str>) -> Option<str> fails { AppErr } {
+    match raw_opt {
+        .None => Option.None,
+        .Some(raw) => {
+            let t: str = raw.trim().lower()
+            if t.len() == 0u64 { return Option.None }
+            if t.len() != 64u64 { fail err_bad("Checksum must be a 64-character SHA-256 hex digest") }
+            for i in 0..t.len() {
+                let b: u8 = t.byte(i)
+                let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+                if !ok { fail err_bad("Checksum must be a 64-character SHA-256 hex digest") }
+            }
+            Option.Some(t)
+        },
+    }
+}
+
+fn validate_chunk_size(requested: Option<i64>) -> i64 needs { sql.Db, std.sys.Env } fails { sql.Error, AppErr } {
+    let max_bytes: i64 = max_upload_chunk_bytes()
+    match requested {
+        .Some(v) => {
+            if v < MIN_UPLOAD_CHUNK_BYTES || v > max_bytes {
+                fail err_bad("Chunk size must be between ${MIN_UPLOAD_CHUNK_BYTES} and ${max_bytes} bytes")
+            }
+            v
+        },
+        .None => load_settings(false)?.upload_chunk_bytes,
+    }
+}
+
+/// Compatibilidad con llamadas existentes: usa el perfil configurado y sin idempotencia explicita.
+pub fn init_upload(ctx: AuthCtx, raw_name: str, declared_size: i64, parent_id: Option<i64>, file_id: Option<i64>) -> UploadInitResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.os.Errno, std.sys.IoError }
+{
+    init_upload_with_options(ctx, raw_name, declared_size, parent_id, file_id, Option.None, "", Option.None)?
+}
+
+pub fn init_upload_with_options(
+    ctx: AuthCtx,
+    raw_name: str,
+    declared_size: i64,
+    parent_id: Option<i64>,
+    file_id: Option<i64>,
+    requested_chunk_size: Option<i64>,
+    client_key: str,
+    expected_checksum: Option<str>,
+) -> UploadInitResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.os.Errno, std.sys.IoError }
+{
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    cleanup_expired_uploads()?
+    if declared_size < 0i64 { fail err_bad("Invalid file size") }
+    if declared_size > max_file_bytes() {
+        fail AppErr { status: 413u16, code: "too_large", message: "File exceeds the configured per-file size limit" }
+    }
+    let checksum_opt: Option<str> = clean_checksum_opt(expected_checksum)?
+    if client_key.len() > 128u64 { fail err_bad("Client key is too long") }
+    let name_precheck: str = if file_id is .None { clean_name(raw_name)? } else { "" }
+    if find_idempotent_session(ctx, client_key)? is .Some(existing) {
+        let same_target: bool = existing.declared_size == declared_size && existing.file_id == file_id && existing.parent_id == parent_id
+        let same_name: bool = file_id is .Some(_) || existing.name == name_precheck
+        if !same_target || !same_name {
+            fail err_conflict("idempotency_conflict", "This upload key was already used with different file parameters")
+        }
+        return response_from_session(existing, true)
+    }
+    let chunk_size: i64 = validate_chunk_size(requested_chunk_size)?
+    let chunk_count: i64 = if declared_size == 0i64 { 0i64 } else { (declared_size + chunk_size - 1i64) / chunk_size }
+    let owner_id: i64 = 0i64
+    let name: str = ""
+    let mime: str = ""
+    if file_id is .Some(fid) {
+        let file: FileRow = accessible_file(ctx, fid, RANK_EDITOR)?
+        if file.kind != "file" { fail err_bad("Only files can be replaced with new versions") }
+        if trashed_effective(file)? { fail err_not_found("File is in trash") }
+        owner_id = file.owner_id
+        name = file.name.clone()
+        mime = mime_for_name(name)
+    } else {
+        let clean: str = if name_precheck.len() > 0u64 { name_precheck.clone() } else { clean_name(raw_name)? }
+        match parent_id {
+            .Some(pid) => {
+                let parent: FileRow = accessible_file(ctx, pid, RANK_EDITOR)?
+                if parent.kind != "folder" { fail err_bad("Destination is not a folder") }
+                if trashed_effective(parent)? { fail err_not_found("Destination folder is in trash") }
+                owner_id = if ctx.user_id > 0i64 { ctx.user_id } else { parent.owner_id }
+            },
+            .None => {
+                require_auth(ctx)?
+                if ctx.link_id > 0i64 && ctx.user_id <= 0i64 { fail err_forbidden("A link cannot upload to My Drive") }
+                owner_id = ctx.user_id
+            },
+        }
+        name = clean
+        mime = mime_for_name(name)
+    }
+    ensure_quota(owner_id, declared_size)?
+    let upload_id: str = random_hex(16u64)?
+    let blob_id: str = random_hex(16u64)?
+    let now: i64 = now_ms()
+    let expires: i64 = now + UPLOAD_TTL_MS
+    let empty: Vec<u8> = Vec.new<u8>()
+    write_blob(blob_id, empty.view_of())?
+    preallocate_blob(blob_id, declared_size)?
+    let link_id: Option<i64> = if ctx.link_id > 0i64 { Option.Some(ctx.link_id) } else { Option.None }
+    let stored_checksum: str = checksum_opt ?? ""
+    let _ = sql"INSERT INTO upload_sessions(id, owner_id, actor_user_id, actor_name, link_id, file_id, parent_id, name, mime, declared_size, received_bytes, blob_id, expires_at, created_at, chunk_size, chunk_count, client_key, checksum) VALUES($upload_id, $owner_id, ${ctx.actor_user_id}, ${ctx.actor_name}, $link_id, $file_id, $parent_id, $name, $mime, $declared_size, 0, $blob_id, $expires, $now, $chunk_size, $chunk_count, $client_key, $stored_checksum)".exec()?
+    UploadInitResponse { upload_id, chunk_size: chunk_size.to_u64(), chunk_count, received: 0i64, declared_size, expires_at: expires, resumed: false, completed: false }
+}
+
+pub fn upload_status(ctx: AuthCtx, upload_id: str) -> UploadStatusResponse
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError }
+{
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    let .Some(session) = upload_by_id(upload_id)? else { fail err_not_found("Upload session not found") }
+    if !upload_belongs(ctx, session) { fail err_forbidden("This upload belongs to another session") }
+    if session.completed_at is .None && session.expires_at <= now_ms() {
+        discard_upload(session)?
+        fail err_not_found("Upload session expired")
+    }
+    let chunk_rows: Vec<UploadChunkRow> = sql"SELECT chunk_index, offset_bytes, size_bytes, checksum FROM upload_chunks WHERE upload_id = $upload_id ORDER BY chunk_index".query_as<UploadChunkRow>()?
+    let uploaded: Vec<i64> = Vec.with_capacity(chunk_rows.len())
+    for row in chunk_rows { uploaded.push(row.chunk_index) }
+    UploadStatusResponse {
+        upload_id: session.id,
+        name: session.name,
+        parent_id: session.parent_id,
+        file_id: session.file_id,
+        chunk_size: session.chunk_size,
+        chunk_count: session.chunk_count,
+        declared_size: session.declared_size,
+        received: session.received_bytes,
+        uploaded_chunks: uploaded,
+        expires_at: session.expires_at,
+        completed: session.completed_at is .Some(_),
+        completed_file_id: session.completed_file_id,
+        completed_version_no: session.completed_version_no,
+        checksum: session.checksum,
+    }
+}
+
+/// Lista sesiones activas del principal para recuperar uploads tras recargar la pagina.
+pub fn list_active_uploads(ctx: AuthCtx) -> Vec<UploadStatusResponse>
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, AppErr, std.sys.IoError }
+{
+    if !has_any_principal(ctx) { fail err_auth("Sign in to continue") }
+    cleanup_expired_uploads()?
+    let rows: Vec<UploadRow> = if ctx.user_id > 0i64 {
+        sql"SELECT id, owner_id, actor_user_id, actor_name, link_id, file_id, parent_id, name, mime, declared_size, received_bytes, blob_id, expires_at, created_at, chunk_size, chunk_count, client_key, completed_at, completed_file_id, completed_version_no, checksum FROM upload_sessions WHERE actor_user_id = ${ctx.actor_user_id} AND completed_at IS NULL ORDER BY created_at DESC".query_as<UploadRow>()?
+    } else if ctx.link_id > 0i64 {
+        sql"SELECT id, owner_id, actor_user_id, actor_name, link_id, file_id, parent_id, name, mime, declared_size, received_bytes, blob_id, expires_at, created_at, chunk_size, chunk_count, client_key, completed_at, completed_file_id, completed_version_no, checksum FROM upload_sessions WHERE actor_user_id IS NULL AND link_id = ${ctx.link_id} AND completed_at IS NULL ORDER BY created_at DESC".query_as<UploadRow>()?
+    } else { Vec.new<UploadRow>() }
+    let out: Vec<UploadStatusResponse> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let chunks: Vec<UploadChunkRow> = sql"SELECT chunk_index, offset_bytes, size_bytes, checksum FROM upload_chunks WHERE upload_id = ${row.id} ORDER BY chunk_index".query_as<UploadChunkRow>()?
+        let uploaded: Vec<i64> = Vec.with_capacity(chunks.len())
+        for c in chunks { uploaded.push(c.chunk_index) }
+        out.push(UploadStatusResponse {
+            upload_id: row.id.clone(),
+            name: row.name.clone(),
+            parent_id: row.parent_id,
+            file_id: row.file_id,
+            chunk_size: row.chunk_size,
+            chunk_count: row.chunk_count,
+            declared_size: row.declared_size,
+            received: row.received_bytes,
+            uploaded_chunks: uploaded,
+            expires_at: row.expires_at,
+            completed: false,
+            completed_file_id: row.completed_file_id,
+            completed_version_no: row.completed_version_no,
+            checksum: row.checksum.clone(),
+        })
+    }
+    out
+}
+
+pub fn abort_upload(ctx: AuthCtx, upload_id: str) -> () needs { sql.Db, std.sys.Fs, std.sys.Env } fails { sql.Error, AppErr, std.sys.IoError } {
+    let .Some(session) = upload_by_id(upload_id)? else { return }
+    if !upload_belongs(ctx, session) { fail err_forbidden("This upload belongs to another session") }
+    if session.completed_at is .Some(_) { fail err_conflict("upload_completed", "Completed uploads cannot be aborted") }
+    discard_upload(session)?
+}

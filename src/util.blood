@@ -1,0 +1,415 @@
+/// Core constants, cryptographic helpers, validation, MIME classification and HTTP formatting.
+namespace bdrive
+
+pub const CHUNK_UPLOAD_BYTES: u64 = 786_432u64
+pub const CHUNK_DOWNLOAD_BYTES: u64 = 2_097_152u64
+pub const MAX_RANGE_RESPONSE_BYTES: u64 = 4_194_304u64
+pub const SESSION_TTL_MS: i64 = 2_592_000_000i64
+pub const UPLOAD_TTL_MS: i64 = 86_400_000i64
+pub const ARCHIVE_TTL_MS: i64 = 3_600_000i64
+pub const TRASH_RETENTION_MS: i64 = 2_592_000_000i64
+pub const DEFAULT_QUOTA_BYTES: i64 = 16_106_127_360i64
+pub const MAX_NAME_BYTES: u64 = 200u64
+pub const MAX_TEXT_EDIT_BYTES: u64 = 900_000u64
+pub const MAX_ARCHIVE_BYTES: u64 = 134_217_728u64
+pub const MAX_ARCHIVE_FILES: u64 = 2_000u64
+pub const MAX_JSON_BYTES: u64 = 1_000_000u64
+pub const LOGIN_MAX_FAILURES: i64 = 8i64
+pub const LOGIN_WINDOW_MS: i64 = 900_000i64
+
+/// An application-level failure that maps directly onto an HTTP JSON error response.
+pub struct AppErr {
+    pub status: u16
+    pub code: str
+    pub message: str
+}
+
+pub fn err_bad(message: str) -> AppErr {
+    AppErr { status: 400u16, code: "bad_request", message: message.clone() }
+}
+
+pub fn err_auth(message: str) -> AppErr {
+    AppErr { status: 401u16, code: "unauthorized", message: message.clone() }
+}
+
+pub fn err_forbidden(message: str) -> AppErr {
+    AppErr { status: 403u16, code: "forbidden", message: message.clone() }
+}
+
+pub fn err_not_found(message: str) -> AppErr {
+    AppErr { status: 404u16, code: "not_found", message: message.clone() }
+}
+
+pub fn err_conflict(code: str, message: str) -> AppErr {
+    AppErr { status: 409u16, code: code.clone(), message: message.clone() }
+}
+
+pub fn err_quota(message: str) -> AppErr {
+    AppErr { status: 413u16, code: "quota_exceeded", message: message.clone() }
+}
+
+pub fn err_rate(message: str) -> AppErr {
+    AppErr { status: 429u16, code: "rate_limited", message: message.clone() }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+/// Cryptographically secure random bytes rendered as lowercase hex.
+pub fn random_hex(n_bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(n_bytes)?
+    std.enc.hex_str(raw.view_of())
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+pub fn sha256_hex_text(text: str) -> str {
+    let bytes: [u8] = text
+    sha256_hex(bytes)
+}
+
+pub fn constant_time_eq_text(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    std.crypto.ct_eq(ab, bb)
+}
+
+/// Validates and normalizes a user-visible file or folder name.
+pub fn clean_name(raw: str) -> str fails { AppErr } {
+    let name: str = raw.trim()
+    if name.len() == 0u64 {
+        fail err_bad("Name cannot be empty")
+    }
+    if name.len() > MAX_NAME_BYTES {
+        fail err_bad("Name cannot exceed 200 bytes")
+    }
+    if name == "." || name == ".." {
+        fail err_bad("Name is reserved")
+    }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail err_bad("Name contains control characters")
+        }
+        if b == '/' || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            fail err_bad("Name contains characters that are not allowed: / \\ : * ? \" < > |")
+        }
+    }
+    name
+}
+
+pub fn valid_email(raw: str) -> str fails { AppErr } {
+    let email: str = raw.trim().lower()
+    if email.len() < 5u64 || email.len() > 254u64 {
+        fail err_bad("Enter a valid email address")
+    }
+    if email.contains(" ") || email.contains("\t") || email.contains("\n") || email.contains("\r") {
+        fail err_bad("Enter a valid email address")
+    }
+    let at: u64 = try {
+        std.text.find(email, "@")?
+    } catch {
+        std.NotFound {} => fail err_bad("Enter a valid email address"),
+    }
+    if at == 0u64 || at + 1u64 >= email.len() {
+        fail err_bad("Enter a valid email address")
+    }
+    let domain: str = email[at + 1u64..]
+    if !domain.contains(".") || domain.starts_with(".") || domain.ends_with(".") {
+        fail err_bad("Enter a valid email address")
+    }
+    email
+}
+
+pub fn validate_password(password: str) -> () fails { AppErr } {
+    if password.len() < 10u64 {
+        fail err_bad("Password must be at least 10 characters")
+    }
+    if password.len() > 256u64 {
+        fail err_bad("Password cannot exceed 256 characters")
+    }
+    let has_letter: bool = false
+    let has_digit: bool = false
+    for i in 0..password.len() {
+        let b: u8 = password.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { has_letter = true }
+        if b >= '0' && b <= '9' { has_digit = true }
+    }
+    if !has_letter || !has_digit {
+        fail err_bad("Password must include at least one letter and one number")
+    }
+}
+
+/// Lowercase extension without the dot, or empty when absent.
+pub fn ext_of(name: str) -> str {
+    let parts: Vec<str> = name.split(".")
+    if parts.len() < 2u64 { return "" }
+    let stem: str = parts[0]
+    if stem.len() == 0u64 { return "" }
+    parts[parts.len() - 1u64].lower()
+}
+
+pub fn text_extension(ext: str) -> bool {
+    ext == "txt" || ext == "md" || ext == "markdown" || ext == "csv" || ext == "tsv"
+        || ext == "json" || ext == "xml" || ext == "yaml" || ext == "yml" || ext == "toml"
+        || ext == "ini" || ext == "cfg" || ext == "conf" || ext == "log" || ext == "env"
+        || ext == "html" || ext == "htm" || ext == "css" || ext == "scss" || ext == "less"
+        || ext == "js" || ext == "mjs" || ext == "cjs" || ext == "jsx" || ext == "ts" || ext == "tsx"
+        || ext == "py" || ext == "rs" || ext == "go" || ext == "java" || ext == "kt" || ext == "kts"
+        || ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "hpp" || ext == "cs"
+        || ext == "rb" || ext == "php" || ext == "swift" || ext == "sh" || ext == "bash" || ext == "zsh"
+        || ext == "ps1" || ext == "bat" || ext == "cmd" || ext == "sql" || ext == "graphql" || ext == "gql"
+        || ext == "blood" || ext == "tex" || ext == "srt" || ext == "vtt" || ext == "nfo" || ext == "readme"
+}
+
+pub fn image_extension(ext: str) -> bool {
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp"
+        || ext == "bmp" || ext == "svg" || ext == "avif" || ext == "ico"
+}
+
+pub fn video_extension(ext: str) -> bool {
+    ext == "mp4" || ext == "webm" || ext == "mov" || ext == "m4v" || ext == "ogv" || ext == "mkv"
+}
+
+pub fn audio_extension(ext: str) -> bool {
+    ext == "mp3" || ext == "wav" || ext == "ogg" || ext == "oga" || ext == "m4a"
+        || ext == "flac" || ext == "aac" || ext == "opus"
+}
+
+pub fn document_extension(ext: str) -> bool {
+    ext == "doc" || ext == "docx" || ext == "xls" || ext == "xlsx" || ext == "ppt" || ext == "pptx"
+        || ext == "odt" || ext == "ods" || ext == "odp" || ext == "rtf" || ext == "pages"
+        || ext == "numbers" || ext == "key"
+}
+
+pub fn archive_extension(ext: str) -> bool {
+    ext == "zip" || ext == "tar" || ext == "gz" || ext == "tgz" || ext == "7z" || ext == "rar"
+        || ext == "bz2" || ext == "xz"
+}
+
+/// Coarse preview category: image, video, audio, pdf, text, document, archive or other.
+pub fn kind_for_name(name: str) -> str {
+    let ext: str = ext_of(name)
+    if image_extension(ext) { return "image" }
+    if video_extension(ext) { return "video" }
+    if audio_extension(ext) { return "audio" }
+    if ext == "pdf" { return "pdf" }
+    if text_extension(ext) { return "text" }
+    if document_extension(ext) { return "document" }
+    if archive_extension(ext) { return "archive" }
+    "other"
+}
+
+pub fn mime_for_name(name: str) -> str {
+    let ext: str = ext_of(name)
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "bmp" { return "image/bmp" }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "avif" { return "image/avif" }
+    if ext == "ico" { return "image/x-icon" }
+    if ext == "mp4" || ext == "m4v" { return "video/mp4" }
+    if ext == "webm" { return "video/webm" }
+    if ext == "mov" { return "video/quicktime" }
+    if ext == "ogv" { return "video/ogg" }
+    if ext == "mkv" { return "video/x-matroska" }
+    if ext == "mp3" { return "audio/mpeg" }
+    if ext == "wav" { return "audio/wav" }
+    if ext == "ogg" || ext == "oga" || ext == "opus" { return "audio/ogg" }
+    if ext == "m4a" { return "audio/mp4" }
+    if ext == "flac" { return "audio/flac" }
+    if ext == "aac" { return "audio/aac" }
+    if ext == "pdf" { return "application/pdf" }
+    if ext == "json" { return "application/json" }
+    if ext == "xml" { return "application/xml" }
+    if ext == "csv" { return "text/csv" }
+    if ext == "md" || ext == "markdown" { return "text/markdown" }
+    if ext == "html" || ext == "htm" { return "text/html" }
+    if ext == "css" { return "text/css" }
+    if ext == "js" || ext == "mjs" || ext == "cjs" || ext == "jsx" { return "text/javascript" }
+    if ext == "txt" || text_extension(ext) { return "text/plain" }
+    if ext == "zip" { return "application/zip" }
+    if ext == "gz" || ext == "tgz" { return "application/gzip" }
+    if ext == "tar" { return "application/x-tar" }
+    if ext == "7z" { return "application/x-7z-compressed" }
+    if ext == "rar" { return "application/vnd.rar" }
+    if ext == "doc" { return "application/msword" }
+    if ext == "docx" { return "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+    if ext == "xls" { return "application/vnd.ms-excel" }
+    if ext == "xlsx" { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
+    if ext == "ppt" { return "application/vnd.ms-powerpoint" }
+    if ext == "pptx" { return "application/vnd.openxmlformats-officedocument.presentationml.presentation" }
+    "application/octet-stream"
+}
+
+/// Content-Type used when serving bytes. Text-like and active formats are downgraded to plain text
+/// or octet-stream so uploaded HTML/SVG can never execute as an application document.
+pub fn serve_content_type(name: str) -> str {
+    let kind: str = kind_for_name(name)
+    if kind == "text" { return "text/plain; charset=utf-8" }
+    if kind == "image" && ext_of(name) == "svg" { return "image/svg+xml" }
+    if kind == "image" || kind == "video" || kind == "audio" || kind == "pdf" {
+        return mime_for_name(name)
+    }
+    "application/octet-stream"
+}
+
+pub fn json_escape(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '"' { out.push("\\\""); i += 1u64 }
+        else if b == '\\' { out.push("\\\\"); i += 1u64 }
+        else if b == '\n' { out.push("\\n"); i += 1u64 }
+        else if b == '\r' { out.push("\\r"); i += 1u64 }
+        else if b == '\t' { out.push("\\t"); i += 1u64 }
+        else if b < 32u8 {
+            out.push("\\u00")
+            out.push(std.enc.hex_str([b]))
+            i += 1u64
+        } else {
+            // Copy the full UTF-8 scalar, then advance past all of its bytes.
+            let n: u64 = utf8_seq_len(b)
+            if i + n <= s.len() {
+                let piece: str = s[i..i + n]
+                out.push(piece)
+                i += n
+            } else {
+                out.push("?")
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn utf8_seq_len(lead: u8) -> u64 {
+    if lead < 128u8 { 1u64 }
+    else if lead >= 240u8 { 4u64 }
+    else if lead >= 224u8 { 3u64 }
+    else if lead >= 192u8 { 2u64 }
+    else { 1u64 }
+}
+
+pub fn error_body(code: str, message: str) -> str {
+    "{\"error\":{\"code\":\"${json_escape(code)}\",\"message\":\"${json_escape(message)}\"}}"
+}
+
+/// RFC 5987 friendly Content-Disposition with an ASCII fallback and UTF-8 filename*.
+pub fn content_disposition(kind: str, name: str) -> str {
+    let fallback: str = ""
+    let at: u64 = 0u64
+    while at < name.len() {
+        let b: u8 = name.byte(at)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == '_' || b == ' ' {
+            fallback.push(name[at..at + 1u64])
+            at += 1u64
+        } else {
+            fallback.push("_")
+            at += utf8_seq_len(b)
+        }
+    }
+    if fallback.len() == 0u64 { fallback.push("download") }
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, name)
+    let out: str = ""
+    out.push(kind)
+    out.push("; filename=\"")
+    out.push(fallback)
+    out.push("\"; filename*=UTF-8''")
+    out.push(encoded)
+    out
+}
+
+pub fn query_value(query: str, key: str) -> str {
+    std.url.query_param(query, key) ?? ""
+}
+
+pub fn query_i64(query: str, key: str) -> Option<i64> {
+    let raw: str = query_value(query, key)
+    if raw.len() == 0u64 { return .None }
+    try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+pub fn query_u64(query: str, key: str) -> Option<u64> {
+    let raw: str = query_value(query, key)
+    if raw.len() == 0u64 { return .None }
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+pub fn parse_bool_text(raw: str) -> bool {
+    raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+}
+
+pub fn role_rank(role: str) -> u8 {
+    if role == "admin" { 3u8 }
+    else if role == "editor" { 2u8 }
+    else if role == "viewer" { 1u8 }
+    else { 0u8 }
+}
+
+pub fn valid_role(role: str) -> bool {
+    role == "viewer" || role == "editor" || role == "admin"
+}
+
+pub fn valid_link_role(role: str) -> bool {
+    role == "viewer" || role == "editor"
+}
+
+pub fn valid_link_access(access: str) -> bool {
+    access == "public" || access == "restricted"
+}
+
+test "names are validated and normalized" {
+    assert clean_name("  report.pdf  ")? == "report.pdf"
+    assert clean_name("a..b")? == "a..b"
+    let bad = try { clean_name("a/b")?; false } catch { e => e.status == 400u16 }
+    assert bad
+    assert try { clean_name("..")?; false } catch { e => e.code == "bad_request" }
+}
+
+test "mime and kind classification" {
+    assert kind_for_name("photo.PNG") == "image"
+    assert mime_for_name("clip.mp4") == "video/mp4"
+    assert kind_for_name("notes.md") == "text"
+    assert kind_for_name("report.pdf") == "pdf"
+    assert kind_for_name("archive.zip") == "archive"
+    assert serve_content_type("page.html") == "text/plain; charset=utf-8"
+    assert serve_content_type("unknown.bin") == "application/octet-stream"
+}
+
+test "json escaping handles quotes and unicode" {
+    assert json_escape("a\"b\\c\n") == "a\\\"b\\\\c\\n"
+    assert json_escape("aÃ±o") == "aÃ±o"
+}
+
+test "content disposition encodes names" {
+    let cd: str = content_disposition("inline", "mi archivo final.pdf")
+    assert cd.contains("filename=\"mi archivo final.pdf\"")
+    assert cd.contains("filename*=UTF-8''mi%20archivo%20final.pdf")
+}
+
+test "sha256 and hex encoding" {
+    assert sha256_hex_text("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let raw: Vec<u8> = std.enc.hex_decode_vec("00ff10")?
+    assert raw.len() == 3u64 && raw[1] == 255u8
+    assert std.enc.hex_str(raw.view_of()) == "00ff10"
+}

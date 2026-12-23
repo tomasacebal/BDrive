@@ -1,0 +1,15 @@
+/// BDrive process entry point: CLI (`setup`, `serve`, `help`, `version`) built in Blood.
+namespace bdrive
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cli_main(std.os.args())
+    }
+}
+
+test "environment defaults parse" {
+    provide { std.sys.Env.Empty } {
+        assert env_port() == 8080u16
+        assert env_bind_addr() == http.LOOPBACK
+    }
+}

@@ -1,0 +1,246 @@
+/// HTTP helpers shared by the API layer: JSON errors, CSRF/origin checks, Range parsing,
+/// security headers and static asset delivery.
+namespace bdrive
+
+pub fn web_dir() -> str needs { std.sys.Env } {
+    env_or("BDRIVE_WEB_DIR", "web")
+}
+
+pub fn json_error(status: u16, code: str, message: str) -> http.Response {
+    http.Response.text(status, error_body(code, message)).with_content_type("application/json")
+}
+
+pub fn app_error_response(e: AppErr) -> http.Response {
+    json_error(e.status, e.code, e.message)
+}
+
+pub fn json_ok<T: std.Json>(status: u16, value: T) -> http.Response {
+    http.Response.json(status, value).with_added_header("Cache-Control", "no-store")
+}
+
+pub fn json_body<T: std.Json>(body: [u8]) -> T fails { AppErr } {
+    if body.len > MAX_JSON_BYTES {
+        fail AppErr { status: 413u16, code: "payload_too_large", message: "JSON request body is too large" }
+    }
+    let parsed: T = try {
+        std.json.decode_bytes<T>(body)?
+    } catch {
+        _ => fail err_bad("Invalid JSON request body"),
+    }
+    parsed
+}
+
+pub fn request_json<T: std.Json>(req: http.Request) -> T fails { AppErr } {
+    json_body<T>(req.body_bytes())?
+}
+
+pub fn parse_positive_id(raw: str) -> i64 fails { AppErr } {
+    if raw.len() == 0u64 || raw.len() > 19u64 { fail err_bad("Invalid numeric id") }
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < '0' || b > '9' { fail err_bad("Invalid numeric id") }
+    }
+    let n: u64 = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail err_bad("Invalid numeric id"),
+        std.Overflow {} => fail err_bad("Invalid numeric id"),
+    }
+    if n == 0u64 || n > std.i64.MAX.to_u64() { fail err_bad("Invalid numeric id") }
+    n.to_i64()
+}
+
+pub fn param_id(req: http.Request, idx: u64) -> i64 fails { AppErr } {
+    let .Some(raw) = req.param(idx) else { fail err_bad("Missing id parameter") }
+    parse_positive_id(raw)?
+}
+
+pub fn optional_query_id(req: http.Request, key: str) -> Option<i64> fails { AppErr } {
+    let raw_query: str = std.bytes.to_str(req.query()) ?? ""
+    let raw: str = query_value(raw_query, key)
+    if raw.len() == 0u64 { return .None }
+    .Some(parse_positive_id(raw)?)
+}
+
+fn origin_host_matches(req: http.Request) -> bool {
+    if req.header("Origin") is .Some(origin) {
+        let .Some(host_hdr) = req.header("Host") else { return false }
+        let trimmed: str = origin.trim()
+        let after_scheme: str = try {
+            std.text.split_once(trimmed, "://")?.after
+        } catch {
+            std.NotFound {} => return false,
+        }
+        let slash: u64 = try {
+            std.text.find(after_scheme, "/")?
+        } catch {
+            std.NotFound {} => after_scheme.len(),
+        }
+        let origin_host: str = after_scheme[..slash].trim()
+        if !origin_host.eq_ignore_ascii_case(host_hdr.trim()) { return false }
+    }
+    true
+}
+
+/// Same-origin CSRF defence for state-changing requests: a custom request header is mandatory
+/// and any Origin header must match the Host header.
+pub fn check_csrf(req: http.Request) -> () fails { AppErr } {
+    if req.method() is .Get || req.method() is .Head || req.method() is .Options { return }
+    let .Some(marker) = req.header("X-BDrive-Request") else {
+        fail AppErr { status: 403u16, code: "csrf_failed", message: "Missing request marker" }
+    }
+    if marker.trim() != "1" {
+        fail AppErr { status: 403u16, code: "csrf_failed", message: "Invalid request marker" }
+    }
+    if !origin_host_matches(req) {
+        fail AppErr { status: 403u16, code: "csrf_failed", message: "Cross-origin request blocked" }
+    }
+}
+
+pub fn ensure_header(move ans: http.Response, name: str, value: str) -> http.Response {
+    if ans.header(name) is .Some(_) { return ans }
+    ans.with_added_header(name, value)
+}
+
+pub const APP_CSP: str = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
+pub fn apply_security_headers(move ans: http.Response, is_api: bool) -> http.Response {
+    ans = ensure_header(move ans, "X-Content-Type-Options", "nosniff")
+    ans = ensure_header(move ans, "Referrer-Policy", "no-referrer")
+    ans = ensure_header(move ans, "X-Frame-Options", "DENY")
+    ans = ensure_header(move ans, "Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    ans = ensure_header(move ans, "Cross-Origin-Resource-Policy", "same-origin")
+    if is_api {
+        ans = ensure_header(move ans, "Cache-Control", "no-store")
+    } else {
+        ans = ensure_header(move ans, "Content-Security-Policy", APP_CSP)
+    }
+    ans
+}
+
+pub fn content_security_headers(move ans: http.Response) -> http.Response {
+    ans = ensure_header(move ans, "X-Content-Type-Options", "nosniff")
+    ans = ensure_header(move ans, "Content-Security-Policy", "default-src 'none'; sandbox")
+    ans = ensure_header(move ans, "Cache-Control", "private, no-store")
+    ans
+}
+
+/// Parses a single-range `Range: bytes=...` header. The returned end is inclusive and the span
+/// is capped at MAX_RANGE_RESPONSE_BYTES so every response keeps bounded memory.
+pub fn parse_range_header(header: str, total: u64) -> (u64, u64) fails { AppErr } {
+    if total == 0u64 {
+        fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" }
+    }
+    let raw: str = header.trim()
+    let spec: str = try {
+        let pair = std.text.split_once(raw, "=")?
+        if !pair.before.trim().eq_ignore_ascii_case("bytes") {
+            fail err_bad("Unsupported range unit")
+        }
+        pair.after.trim().clone()
+    } catch {
+        std.NotFound {} => fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" },
+        e => fail e,
+    }
+    if spec.contains(",") {
+        fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Multiple ranges are not supported" }
+    }
+    let parts = try {
+        std.text.split_once(spec, "-")?
+    } catch {
+        std.NotFound {} => fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" },
+    }
+    let start_raw: str = parts.before.trim()
+    let end_raw: str = parts.after.trim()
+    if start_raw.len() == 0u64 && end_raw.len() == 0u64 {
+        fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" }
+    }
+    let mut_start: u64 = 0u64
+    let mut_end: u64 = 0u64
+    if start_raw.len() == 0u64 {
+        let suffix: u64 = try { std.num.parse_u64(end_raw)? } catch { _ => fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" } }
+        if suffix == 0u64 { fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" } }
+        let take: u64 = if suffix < total { suffix } else { total }
+        mut_start = total - take
+        mut_end = total - 1u64
+    } else {
+        let start: u64 = try { std.num.parse_u64(start_raw)? } catch { _ => fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" } }
+        if start >= total { fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" } }
+        let last: u64 = if end_raw.len() == 0u64 {
+            total - 1u64
+        } else {
+            let e: u64 = try { std.num.parse_u64(end_raw)? } catch { _ => fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" } }
+            if e < start { fail AppErr { status: 416u16, code: "range_not_satisfiable", message: "Range cannot be satisfied" } }
+            if e >= total { total - 1u64 } else { e }
+        }
+        mut_start = start
+        mut_end = last
+    }
+    let max_len: u64 = MAX_RANGE_RESPONSE_BYTES
+    if mut_end - mut_start + 1u64 > max_len {
+        mut_end = mut_start + max_len - 1u64
+    }
+    (mut_start, mut_end)
+}
+
+pub fn bytes_starts_with_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if haystack.len < needle.len { return false }
+    for i in 0..needle.len {
+        if haystack[i] != needle[i] { return false }
+    }
+    true
+}
+
+pub fn serve_web_file(rel_path: str, content_type: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let path: str = std.path.join(web_dir(), rel_path)
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500u16, "static_missing", "Static asset is missing; check BDRIVE_WEB_DIR"),
+    }
+    http.Response.bytes(200u16, data).with_content_type(content_type).with_added_header("Cache-Control", "no-cache")
+}
+
+pub fn serve_static_asset(name: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let rel: str = ""
+    let mime: str = ""
+    if name == "icon.svg" || name == "favicon.svg" { rel = "static/favicon.svg"; mime = "image/svg+xml" }
+    else if name == "favicon.ico" { rel = "static/favicon.ico"; mime = "image/x-icon" }
+    else if name == "favicon-32.png" { rel = "static/favicon-32x32.png"; mime = "image/png" }
+    else if name == "favicon-16.png" { rel = "static/favicon-16x16.png"; mime = "image/png" }
+    else if name == "apple-touch-icon.png" { rel = "static/apple-touch-icon.png"; mime = "image/png" }
+    else if name == "icon-192.png" { rel = "static/icon-192.png"; mime = "image/png" }
+    else if name == "icon-512.png" { rel = "static/icon-512.png"; mime = "image/png" }
+    else if name == "icon-dark-192.png" { rel = "static/icon-dark-192.png"; mime = "image/png" }
+    else if name == "icon-dark-512.png" { rel = "static/icon-dark-512.png"; mime = "image/png" }
+    else if name == "maskable-192.png" { rel = "static/maskable-192.png"; mime = "image/png" }
+    else if name == "maskable-512.png" { rel = "static/maskable-512.png"; mime = "image/png" }
+    else if name == "maskable-dark-192.png" { rel = "static/maskable-dark-192.png"; mime = "image/png" }
+    else if name == "maskable-dark-512.png" { rel = "static/maskable-dark-512.png"; mime = "image/png" }
+    else if name == "og-image.png" { rel = "static/og-image.png"; mime = "image/png" }
+    else if name == "manifest.webmanifest" { rel = "static/manifest.webmanifest"; mime = "application/manifest+json" }
+    else if name == "logo.svg" { rel = "static/logo.svg"; mime = "image/svg+xml" }
+    else if name == "logo-dark.svg" { rel = "static/logo-dark.svg"; mime = "image/svg+xml" }
+    else if name == "logo-white.svg" { rel = "static/logo-white.svg"; mime = "image/svg+xml" }
+    else if name == "symbol.svg" { rel = "static/symbol.svg"; mime = "image/svg+xml" }
+    else { return json_error(404u16, "not_found", "Asset not found") }
+    serve_web_file(rel, mime).with_header("Cache-Control", "public, max-age=604800")
+}
+
+test "range parser handles open, bounded, suffix and capped ranges" {
+    let (s1, e1) = parse_range_header("bytes=10-19", 100u64)?
+    assert s1 == 10u64 && e1 == 19u64
+    let (s2, e2) = parse_range_header("bytes=90-", 100u64)?
+    assert s2 == 90u64 && e2 == 99u64
+    let (s3, e3) = parse_range_header("bytes=-10", 100u64)?
+    assert s3 == 90u64 && e3 == 99u64
+    let oversized: u64 = 20_000_000u64
+    let (s4, e4) = parse_range_header("bytes=0-", oversized)?
+    assert s4 == 0u64 && e4 == MAX_RANGE_RESPONSE_BYTES - 1u64
+    let bad = try { let _ = parse_range_header("bytes=200-300", 100u64)?; false } catch { e => e.status == 416u16 }
+    assert bad
+}
+
+test "error body helper escapes messages" {
+    assert error_body("x", "a\"b") == "{\"error\":{\"code\":\"x\",\"message\":\"a\\\"b\"}}"
+}

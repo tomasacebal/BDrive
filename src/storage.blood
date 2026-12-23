@@ -1,0 +1,192 @@
+/// Filesystem blob store layout, integrity hashing and per-user storage quota accounting.
+namespace bdrive
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.trim().len() > 0u64 { v.trim().clone() } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    env_or("BDRIVE_DATA_DIR", "data")
+}
+
+pub fn blobs_dir() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "blobs")
+}
+
+pub fn archives_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(data_dir(), "tmp"), "archives")
+}
+
+pub fn blob_path(blob_id: str) -> str needs { std.sys.Env } {
+    std.path.join(blobs_dir(), blob_id)
+}
+
+pub fn archive_path(archive_id: str) -> str needs { std.sys.Env } {
+    std.path.join(archives_dir(), "${archive_id}.zip")
+}
+
+pub fn ensure_storage_dirs() -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(blobs_dir())?
+    std.sys.Fs.make_dir_all(archives_dir())?
+}
+
+pub fn write_blob(blob_id: str, bytes: [u8]) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+    out.push_bytes(bytes)
+    std.sys.Fs.write(blob_path(blob_id), out)?
+}
+
+pub fn copy_blob(src_blob_id: str, dst_blob_id: str) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.copy_file(blob_path(src_blob_id), blob_path(dst_blob_id))?
+}
+
+pub fn delete_blob(blob_id: str) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if blob_id.len() == 0u64 { return }
+    if !blob_exists(blob_id)? { return }
+    std.sys.Fs.remove(blob_path(blob_id))?
+}
+
+pub fn blob_exists(blob_id: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.exists(blob_path(blob_id))?
+}
+
+/// Reads at most `len` bytes from `offset`, returning the bytes and the blob's total size.
+pub fn read_blob_range(blob_id: str, offset: u64, len: u64) -> (Vec<u8>, u64)
+    needs { std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError }
+{
+    let fd: std.os.Fd = std.sys.Fs.open(blob_path(blob_id), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let total: u64 = std.sys.Fs.size(fd)?
+    if offset >= total || len == 0u64 {
+        return (Vec.new<u8>(), total)
+    }
+    let avail: u64 = total - offset
+    let want: u64 = if len < avail { len } else { avail }
+    let data: Vec<u8> = std.sys.Fs.read_exact_at(fd, offset, want)?
+    (data, total)
+}
+
+/// Preasigna el tamano logico del blob de staging para permitir escrituras paralelas fuera de orden.
+pub fn preallocate_blob(blob_id: str, size: i64) -> () needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if size <= 0i64 { return }
+    let fd: std.os.Fd = std.sys.Fs.open(blob_path(blob_id), std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, size.to_u64())?
+}
+
+/// Calcula SHA-256 completo y verifica el checksum de cada chunk contra lo recibido.
+/// Devuelve (checksum_del_blob, indice_del_primer_chunk_invalido_o_-1).
+pub fn verify_blob_chunks(blob_id: str, chunk_size: u64, chunks: [UploadChunkRow]) -> (str, i64)
+    needs { std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError }
+{
+    let fd: std.os.Fd = std.sys.Fs.open(blob_path(blob_id), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    let count: u64 = chunks.len
+    let i: u64 = 0u64
+    while i < count {
+        let row: UploadChunkRow = chunks[i]
+        if row.chunk_index != i.to_i64() { return ("", i.to_i64()) }
+        let offset: u64 = (i * chunk_size)
+        if offset != row.offset_bytes.to_u64() || row.size_bytes <= 0i64 { return ("", i.to_i64()) }
+        let want: u64 = row.size_bytes.to_u64()
+        let data: Vec<u8> = std.sys.Fs.read_exact_at(fd, offset, want)?
+        if data.len() != want { return ("", i.to_i64()) }
+        let chunk_bytes: [u8] = data.view_of()
+        hasher.update(chunk_bytes)
+        if row.checksum.len() > 0u64 {
+            let chunk_hash: str = sha256_hex(chunk_bytes)
+            if chunk_hash != row.checksum { return ("", i.to_i64()) }
+        }
+        i += 1u64
+    }
+    (std.enc.hex_32(hasher.finish()), -1i64)
+}
+
+/// Streams the blob through SHA-256 in 256 KiB windows and returns lowercase hex.
+pub fn blob_checksum(blob_id: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(blob_path(blob_id), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let total: u64 = std.sys.Fs.size(fd)?
+    let hasher = std.crypto.Sha256.new()
+    let off: u64 = 0u64
+    while off < total {
+        let rem: u64 = total - off
+        let take: u64 = if rem > 262_144u64 { 262_144u64 } else { rem }
+        let chunk: Vec<u8> = std.sys.Fs.read_exact_at(fd, off, take)?
+        hasher.update(chunk.view_of())
+        off += take
+    }
+    let digest = hasher.finish()
+    std.enc.hex_32(digest)
+}
+
+pub fn checksum_of_bytes(bytes: [u8]) -> str {
+    sha256_hex(bytes)
+}
+
+pub fn max_file_bytes() -> i64 needs { std.sys.Env } {
+    let raw: str = env_or("BDRIVE_MAX_FILE_BYTES", "2147483648")
+    let parsed: i64 = try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => 2_147_483_648i64,
+        std.Overflow {} => 2_147_483_648i64,
+    }
+    if parsed < 1_048_576i64 { 1_048_576i64 } else { parsed }
+}
+
+/// Fails with 413 unless `owner_id` has room for `extra_bytes` more stored data.
+pub fn ensure_quota(owner_id: i64, extra_bytes: i64) -> () needs { sql.Db } fails { sql.Error, AppErr } {
+    if extra_bytes <= 0i64 { return }
+    let .Some(owner) = user_by_id(owner_id)? else {
+        fail err_not_found("Storage owner not found")
+    }
+    let used: i64 = quota_used(owner_id)?
+    if used > owner.quota_bytes || extra_bytes > owner.quota_bytes - used {
+        fail err_quota("Storage quota exceeded. Free space or ask an administrator for more storage.")
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct QuotaInfo {
+    pub used: i64
+    pub limit: i64
+    pub available: i64
+    pub percent: f64
+    pub file_count: i64
+    pub max_file_bytes: i64
+}
+
+pub fn quota_summary(owner_id: i64) -> QuotaInfo needs { sql.Db, std.sys.Env } fails { sql.Error } {
+    let .Some(owner) = user_by_id(owner_id)? else {
+        return QuotaInfo { used: 0i64, limit: 0i64, available: 0i64, percent: 0.0f64, file_count: 0i64, max_file_bytes: max_file_bytes() }
+    }
+    let used: i64 = quota_used(owner_id)?
+    let available: i64 = if owner.quota_bytes > used { owner.quota_bytes - used } else { 0i64 }
+    let percent: f64 = if owner.quota_bytes > 0i64 {
+        (used.to_f64() / owner.quota_bytes.to_f64()) * 100.0f64
+    } else { 100.0f64 }
+    let files: i64 = sql"SELECT COUNT(*) AS n FROM files WHERE owner_id = $owner_id AND kind = 'file' AND trashed_at IS NULL".scalar<i64>()?
+    QuotaInfo { used, limit: owner.quota_bytes, available, percent, file_count: files, max_file_bytes: max_file_bytes() }
+}
+
+test "blob write, range read, checksum and delete in MemFs" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BDRIVE_DATA_DIR", "test-bdrive")])?), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        ensure_storage_dirs()?
+        let bytes: Vec<u8> = std.bytes.of_str("hello blob world")
+        write_blob("blob-1", bytes.view_of())?
+        assert blob_exists("blob-1")?
+        let (part, total) = read_blob_range("blob-1", 6u64, 4u64)?
+        assert total == 16u64
+        assert (std.bytes.to_str(part.view_of()) ?? "") == "blob"
+        assert blob_checksum("blob-1")? == sha256_hex_text("hello blob world")
+        delete_blob("blob-1")?
+        assert !blob_exists("blob-1")?
+    }
+}

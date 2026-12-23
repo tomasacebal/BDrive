@@ -1,0 +1,153 @@
+/// Pruebas nativas del protocolo de uploads reanudables y settings de transferencia.
+namespace bdrive
+
+fn transfer_env_map() -> std.sys.EnvMap {
+    std.sys.EnvMap.from([("BDRIVE_DATA_DIR", "test-transfer"), ("BDRIVE_WEB_DIR", "web")]) ?? std.sys.EnvMap.empty()
+}
+
+fn transfer_user(email: str, role: str, quota: i64) -> UserRow needs { sql.Db } fails { sql.Error, AppErr } {
+    let at: i64 = 1_700_000_000_000i64
+    let id: i64 = sql"INSERT INTO users(email, name, password_hash, role, quota_bytes, disabled, created_at, updated_at) VALUES($email, 'Transfer User', 'hash', $role, $quota, 0, $at, $at) RETURNING id".returning_one<IdRow>()?.id
+    match user_by_id(id)? {
+        .Some(row) => row,
+        .None => fail err_not_found("test user missing"),
+    }
+}
+
+fn pattern_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(((i * 31u64 + 7u64) % 251u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "uploads: chunks fuera de orden, idempotencia, integridad y limpieza" {
+    let env: std.sys.EnvMap = transfer_env_map()
+    provide { sql.sqlite.Memory, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Clock.Live, std.sys.Random.Live } {
+        init_db()?
+        ensure_storage_dirs()?
+        let user: UserRow = transfer_user("transfer@example.com", "admin", 100_000_000i64)?
+        let ctx: AuthCtx = ctx_from_user(user)
+        let total: u64 = 150_000u64
+        let bytes: Vec<u8> = pattern_bytes(total)
+        let chunk: i64 = 65_536i64
+        let full_hash: str = sha256_hex(bytes.view_of())
+        let init = init_upload_with_options(ctx, "big.bin", total.to_i64(), Option.None, Option.None, Option.Some(chunk), "native-key-1", Option.Some(full_hash.clone()))?
+        let again = init_upload_with_options(ctx, "big.bin", total.to_i64(), Option.None, Option.None, Option.Some(chunk), "native-key-1", Option.Some(full_hash.clone()))?
+        assert again.upload_id == init.upload_id && again.resumed && init.chunk_count == 3i64
+
+        // Chunk final primero (fuera de orden) con checksum correcto.
+        let tail: [u8] = bytes.view_of()[131_072u64..150_000u64]
+        let tail_hash: str = sha256_hex(tail)
+        let r2 = upload_chunk_at(ctx, init.upload_id, 2i64, tail, Option.Some(tail_hash.clone()))?
+        assert r2.received == 18_928i64
+        let r2b = upload_chunk_at(ctx, init.upload_id, 2i64, tail, Option.Some(tail_hash.clone()))?
+        assert r2b.chunk_index == 2i64
+        let conflict: bool = try {
+            let _ = upload_chunk_at(ctx, init.upload_id, 2i64, bytes.view_of()[0u64..16u64], Option.None)?; false
+        } catch { AppErr { status, .. } => status == 409u16, err => fail err }
+        assert conflict
+        let bad_chunk: bool = try {
+            let _ = upload_chunk_at(ctx, init.upload_id, 0i64, bytes.view_of()[0u64..65_536u64], Option.Some(tail_hash))?; false
+        } catch { AppErr { status, .. } => status == 400u16, err => fail err }
+        assert bad_chunk
+
+        let p0 = upload_chunk_at(ctx, init.upload_id, 0i64, bytes.view_of()[0u64..65_536u64], Option.None)?
+        let p1 = upload_chunk_at(ctx, init.upload_id, 1i64, bytes.view_of()[65_536u64..131_072u64], Option.None)?
+        assert p0.received == 84_464i64 && p1.received == 150_000i64
+        let st = upload_status(ctx, init.upload_id)?
+        assert st.uploaded_chunks.len() == 3u64 && st.received == 150_000i64
+        let done = complete_upload(ctx, init.upload_id)?
+        assert done.version_no == 1i64 && done.item.size == 150_000i64 && done.checksum == full_hash
+        let done_again = complete_upload(ctx, init.upload_id)?
+        assert done_again.item.id == done.item.id && done_again.version_no == 1i64
+        assert list_my_root(ctx)?.len() == 1u64
+        let saved_file = get_file(done.item.id)?
+        let .Some(saved_version) = current_version(saved_file)? else { fail err_not_found("missing version") }
+        let (saved, _sz) = read_blob_range(saved_version.blob_id, 0u64, total)?
+        assert saved.len() == total && sha256_hex(saved.view_of()) == full_hash
+
+        // Corrupcion del staging: se detecta, se descarta el chunk invalido y se puede reintentar.
+        let tamper = init_upload_with_options(ctx, "tamper.bin", 8i64, Option.None, Option.None, Option.Some(chunk), "native-key-2", Option.None)?
+        let good: Vec<u8> = std.bytes.of_str("abcdefgh")
+        let wrong: Vec<u8> = std.bytes.of_str("ABCDEFGH")
+        let _ = upload_chunk_at(ctx, tamper.upload_id, 0i64, good.view_of(), Option.None)?
+        let .Some(tamper_row) = upload_by_id(tamper.upload_id)? else { fail err_not_found("missing upload") }
+        write_blob(tamper_row.blob_id, wrong.view_of())?
+        let corrupt: bool = try {
+            let _ = complete_upload(ctx, tamper.upload_id)?; false
+        } catch { AppErr { status, code, .. } => status == 422u16 && code == "integrity_mismatch", err => fail err }
+        assert corrupt
+        let tamper_status = upload_status(ctx, tamper.upload_id)?
+        assert tamper_status.uploaded_chunks.len() == 0u64 && tamper_status.received == 0i64
+        let _ = upload_chunk_at(ctx, tamper.upload_id, 0i64, good.view_of(), Option.None)?
+        let tamper_done = complete_upload(ctx, tamper.upload_id)?
+        assert tamper_done.checksum == sha256_hex_text("abcdefgh")
+
+        // Checksum global incorrecto: falla 422 y abort libera la sesion.
+        let bad_init = init_upload_with_options(ctx, "bad.bin", 5i64, Option.None, Option.None, Option.Some(chunk), "native-key-3", Option.Some(sha256_hex_text("wrong")))?
+        let hello: Vec<u8> = std.bytes.of_str("hello")
+        let _ = upload_chunk_at(ctx, bad_init.upload_id, 0i64, hello.view_of(), Option.None)?
+        let mismatch: bool = try {
+            let _ = complete_upload(ctx, bad_init.upload_id)?; false
+        } catch { AppErr { status, code, .. } => status == 422u16 && code == "checksum_mismatch", err => fail err }
+        assert mismatch
+        abort_upload(ctx, bad_init.upload_id)?
+        assert upload_by_id(bad_init.upload_id)? is .None
+
+        // Sesiones vencidas: cleanup borra fila y staging blob.
+        let exp_init = init_upload_with_options(ctx, "expired.bin", 5i64, Option.None, Option.None, Option.Some(chunk), "native-key-4", Option.None)?
+        let .Some(exp_row) = upload_by_id(exp_init.upload_id)? else { fail err_not_found("missing upload") }
+        let _ = sql"UPDATE upload_sessions SET expires_at = 0 WHERE id = ${exp_init.upload_id}".exec()?
+        cleanup_expired_uploads()?
+        assert upload_by_id(exp_init.upload_id)? is .None
+        assert !blob_exists(exp_row.blob_id)?
+    }
+}
+
+test "schema: migracion aditiva de uploads legacy" {
+    provide { sql.sqlite.Memory } {
+        let legacy: str = "CREATE TABLE upload_sessions (id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, actor_user_id INTEGER, actor_name TEXT NOT NULL, link_id INTEGER, file_id INTEGER, parent_id INTEGER, name TEXT NOT NULL, mime TEXT NOT NULL, declared_size INTEGER NOT NULL, received_bytes INTEGER NOT NULL DEFAULT 0, blob_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)"
+        sql.exec_script(legacy)?
+        init_db()?
+        sql.exec_script("CREATE INDEX IF NOT EXISTS idx_uploads_client ON upload_sessions(owner_id, client_key)")?
+        let count: i64 = sql"SELECT COUNT(*) AS n FROM settings".scalar<i64>()?
+        assert count == 0i64
+    }
+}
+
+test "settings: perfiles de despliegue y validacion" {
+    let env: std.sys.EnvMap = transfer_env_map()
+    provide { sql.sqlite.Memory, std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Clock.Live, std.sys.Random.Live } {
+        init_db()?
+        let admin_row: UserRow = transfer_user("admin-settings@example.com", "admin", 100_000_000i64)?
+        let user_row: UserRow = transfer_user("user-settings@example.com", "user", 100_000_000i64)?
+        let admin: AuthCtx = ctx_from_user(admin_row)
+        let regular: AuthCtx = ctx_from_user(user_row)
+        let defaults = load_settings(true)?
+        assert defaults.deployment_mode == "standard" && defaults.upload_chunk_bytes == 786432i64 && defaults.upload_parallelism == 2i64
+        let patched = update_settings(admin, SettingsPatchReq { deployment_mode: Option.Some("cloudflare") })?
+        assert patched.deployment_mode == "cloudflare" && patched.upload_chunk_bytes == 524288i64 && patched.upload_parallelism == 4i64 && patched.upload_retry_attempts == 5i64
+        let persisted = load_settings(false)?
+        assert persisted.deployment_mode == "cloudflare" && persisted.upload_chunk_bytes == 524288i64
+        let denied: bool = try {
+            let _ = update_settings(regular, SettingsPatchReq { deployment_mode: Option.Some("standard") })?; false
+        } catch { AppErr { status, .. } => status == 403u16, err => fail err }
+        assert denied
+        let invalid: bool = try {
+            let _ = update_settings(admin, SettingsPatchReq { upload_chunk_bytes: Option.Some(1024i64) })?; false
+        } catch { AppErr { status, .. } => status == 400u16, err => fail err }
+        assert invalid
+        let custom = update_settings(admin, SettingsPatchReq {
+            upload_chunk_bytes: Option.Some(262144i64),
+            upload_parallelism: Option.Some(3i64),
+            upload_retry_attempts: Option.Some(2i64),
+            upload_retry_base_ms: Option.Some(200i64),
+            upload_retry_max_ms: Option.Some(1000i64),
+        })?
+        assert custom.upload_chunk_bytes == 262144i64 && custom.upload_parallelism == 3i64 && custom.upload_retry_attempts == 2i64
+    }
+}
