@@ -1,0 +1,56 @@
+{
+  "label": "current-run3",
+  "binary": "build\\bdrive.exe",
+  "timestamp": "2026-12-23T17:12:37Z",
+  "cpu_throttle": 4,
+  "directory_items": 500,
+  "viewport": "1280x800",
+  "auth_page": {
+    "lcp_ms": 252,
+    "fcp_ms": 252,
+    "cls": 0,
+    "tbt_ms": 24,
+    "long_tasks": 1,
+    "dcl_ms": 86.1,
+    "load_ms": 88.3,
+    "wall_ms": 1202.1
+  },
+  "drive_boot": {
+    "lcp_ms": 356,
+    "fcp_ms": 356,
+    "cls": 0,
+    "tbt_ms": 99,
+    "long_tasks": 1,
+    "dcl_ms": 73,
+    "load_ms": 76.1,
+    "app_ready_ms": 573.9
+  },
+  "large_directory": {
+    "navigation_ms": {
+      "n": 3,
+      "p50_ms": 133.1,
+      "p95_ms": 211.1,
+      "max_ms": 211.1
+    },
+    "rendered_rows": 22,
+    "has_virtual_spacer": true,
+    "dom_nodes": 779,
+    "js_heap_mib": 4.07
+  },
+  "interactions": {
+    "selection_render_ms": {
+      "n": 12,
+      "p50_ms": 40.5,
+      "p95_ms": 47,
+      "max_ms": 47
+    },
+    "sort_toggle_ms": 81.8,
+    "grid_toggle_ms": 105.5,
+    "grid_virtual_cards": 28
+  },
+  "cache": {
+    "cached_navigation_ms": 94.0,
+    "files_requests_during_cached_nav": 0
+  },
+  "ok": true
+}

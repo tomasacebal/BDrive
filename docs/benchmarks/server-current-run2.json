@@ -1,0 +1,158 @@
+{
+  "label": "current-run2",
+  "binary": ".\\build\\bdrive.exe",
+  "timestamp": "2026-12-23T17:14:09.165Z",
+  "machine": {
+    "platform": "win32",
+    "os": "Windows 10.0.19045",
+    "cpu": "Intel(R) Core(TM) i5-8400 CPU @ 2.80GHz",
+    "logical_cpus": 6,
+    "memory_gib": 7.89,
+    "node": "v25.2.1"
+  },
+  "parameters": {
+    "directory_items": 1000,
+    "latency_iterations": 15,
+    "upload_sizes_mib": [
+      1,
+      16,
+      64
+    ],
+    "download_chunk_kib": 2048
+  },
+  "uploads": {
+    "1MiB": {
+      "bytes": 1048576,
+      "seconds": 0.085,
+      "throughput_mib_s": 11.74,
+      "chunk_latency_ms": {
+        "n": 2,
+        "mean_ms": 9.498,
+        "p50_ms": 7.896,
+        "p95_ms": 11.1,
+        "p99_ms": 11.1,
+        "max_ms": 11.1
+      }
+    },
+    "16MiB": {
+      "bytes": 16777216,
+      "seconds": 0.386,
+      "throughput_mib_s": 41.45,
+      "chunk_latency_ms": {
+        "n": 22,
+        "mean_ms": 10.544,
+        "p50_ms": 8.437,
+        "p95_ms": 13.041,
+        "p99_ms": 44.488,
+        "max_ms": 44.488
+      }
+    },
+    "64MiB": {
+      "bytes": 67108864,
+      "seconds": 1.3,
+      "throughput_mib_s": 49.22,
+      "chunk_latency_ms": {
+        "n": 86,
+        "mean_ms": 10.145,
+        "p50_ms": 9.273,
+        "p95_ms": 11.888,
+        "p99_ms": 45.324,
+        "max_ms": 45.324
+      }
+    },
+    "64MiB_cloudflare_parallel": {
+      "bytes": 67108864,
+      "seconds": 3.221,
+      "throughput_mib_s": 19.87,
+      "chunks": 128
+    }
+  },
+  "downloads": {
+    "1MiB": {
+      "bytes": 1048576,
+      "seconds": 0.009,
+      "throughput_mib_s": 109.85
+    },
+    "16MiB": {
+      "bytes": 16777216,
+      "seconds": 0.125,
+      "throughput_mib_s": 128.38
+    },
+    "64MiB": {
+      "bytes": 67108864,
+      "seconds": 0.575,
+      "throughput_mib_s": 111.37
+    },
+    "64MiB_after_parallel": {
+      "bytes": 67108864,
+      "seconds": 0.503,
+      "throughput_mib_s": 127.34
+    }
+  },
+  "directory_ops": {
+    "seed_ms": 7101,
+    "list_directory": {
+      "n": 15,
+      "mean_ms": 6.402,
+      "p50_ms": 6.274,
+      "p95_ms": 7.313,
+      "p99_ms": 7.313,
+      "max_ms": 7.313
+    },
+    "search_directory": {
+      "n": 15,
+      "mean_ms": 3.994,
+      "p50_ms": 3.936,
+      "p95_ms": 4.452,
+      "p99_ms": 4.452,
+      "max_ms": 4.452
+    },
+    "root_listing": {
+      "n": 15,
+      "mean_ms": 2.907,
+      "p50_ms": 2.882,
+      "p95_ms": 3.164,
+      "p99_ms": 3.164,
+      "max_ms": 3.164
+    },
+    "session_info": {
+      "n": 15,
+      "mean_ms": 2.138,
+      "p50_ms": 2.084,
+      "p95_ms": 2.331,
+      "p99_ms": 2.331,
+      "max_ms": 2.331
+    },
+    "health": {
+      "n": 15,
+      "mean_ms": 0.24,
+      "p50_ms": 0.238,
+      "p95_ms": 0.276,
+      "p99_ms": 0.276,
+      "max_ms": 0.276
+    },
+    "range_206": {
+      "n": 15,
+      "mean_ms": 2.207,
+      "p50_ms": 2.137,
+      "p95_ms": 2.968,
+      "p99_ms": 2.968,
+      "max_ms": 2.968
+    }
+  },
+  "concurrency": {
+    "clients": 12,
+    "operation": "list_directory",
+    "wall_seconds": 0.072,
+    "requests_per_second": 167.27
+  },
+  "resources": {
+    "peak_rss_mib": 27.8,
+    "final_rss_mib": 16.3,
+    "server_cpu_seconds": 5.969,
+    "workload_seconds": 8.594
+  },
+  "supports_settings": true,
+  "supports_parallel_chunks": true,
+  "ok": true
+}

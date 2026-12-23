@@ -1,0 +1,161 @@
+{
+  "ok": true,
+  "timestamp": "2026-12-23T17:18:40.159Z",
+  "binary": ".\\build\\bdrive.exe",
+  "machine": {
+    "platform": "win32",
+    "os": "win32 10.0.19045",
+    "cpu": "Intel(R) Core(TM) i5-8400 CPU @ 2.80GHz",
+    "logical_cpus": 6,
+    "memory_gib": 7.89,
+    "node": "v25.2.1"
+  },
+  "parameters": {
+    "duration_s": 12,
+    "workers": 12,
+    "seed_items": 120,
+    "max_rss_mib": 192,
+    "file_sizes_bytes": [
+      16384,
+      131072,
+      524288,
+      1572864
+    ]
+  },
+  "counts": {
+    "uploaded_files": 123,
+    "downloaded_files": 489,
+    "lists": 667,
+    "searches": 649,
+    "chunk_uploads": 187,
+    "range_206": 164,
+    "total_http": 2406
+  },
+  "latency_ms": {
+    "upload_init": {
+      "n": 123,
+      "p50_ms": 62.28,
+      "p95_ms": 144.08,
+      "p99_ms": 255.13,
+      "max_ms": 290.94
+    },
+    "upload_chunk": {
+      "n": 187,
+      "p50_ms": 114.53,
+      "p95_ms": 261.46,
+      "p99_ms": 379.25,
+      "max_ms": 409.23
+    },
+    "upload_complete": {
+      "n": 123,
+      "p50_ms": 48.39,
+      "p95_ms": 154.17,
+      "p99_ms": 262.94,
+      "max_ms": 314.33
+    },
+    "download": {
+      "n": 489,
+      "p50_ms": 42.14,
+      "p95_ms": 129.25,
+      "p99_ms": 285.65,
+      "max_ms": 301.03
+    },
+    "list": {
+      "n": 667,
+      "p50_ms": 41.78,
+      "p95_ms": 133.96,
+      "p99_ms": 257.39,
+      "max_ms": 313.95
+    },
+    "search": {
+      "n": 649,
+      "p50_ms": 43.14,
+      "p95_ms": 134.07,
+      "p99_ms": 250,
+      "max_ms": 296.23
+    },
+    "range": {
+      "n": 164,
+      "p50_ms": 36.42,
+      "p95_ms": 111.67,
+      "p99_ms": 244.95,
+      "max_ms": 277.64
+    }
+  },
+  "errors": {
+    "chunk_conflict_race": {
+      "statuses": [
+        200,
+        409
+      ],
+      "expected": [
+        200,
+        409
+      ]
+    },
+    "idempotent_complete_race": {
+      "statuses": [
+        201,
+        201,
+        201,
+        201,
+        201
+      ],
+      "distinct_file_ids": 1
+    },
+    "validation": [
+      {
+        "case": "completed upload chunk",
+        "status": 409,
+        "ok": true
+      },
+      {
+        "case": "unknown file",
+        "status": 404,
+        "ok": true
+      },
+      {
+        "case": "negative upload size",
+        "status": 400,
+        "ok": true
+      },
+      {
+        "case": "unauthenticated me",
+        "status": 401,
+        "ok": true
+      }
+    ],
+    "unexpected": [],
+    "server_5xx": []
+  },
+  "integrity": {
+    "uploaded_files_verified": 123,
+    "downloaded_files_verified": 489,
+    "range_206_verified": 164,
+    "final_files_in_stress_folder": 124,
+    "expected_final_files": 124,
+    "missing_files": 0,
+    "duplicate_names": 0,
+    "unexpected_items": 0,
+    "ok": true
+  },
+  "cleanup": {
+    "active_seen_before_abort": true,
+    "abort_status": 204,
+    "get_after_abort": 404,
+    "active_uploads_remaining": 0,
+    "blobs_before": 124,
+    "blobs_after": 124,
+    "ok": true
+  },
+  "resources": {
+    "peak_rss_mib": 27.9,
+    "final_rss_mib": 13.2,
+    "max_rss_mib_limit": 192,
+    "server_cpu_seconds": 9.109,
+    "elapsed_seconds": 13.68,
+    "load_wall_seconds": 12.16,
+    "cpu_utilization_percent": 66.6,
+    "stats_available": true
+  }
+}
