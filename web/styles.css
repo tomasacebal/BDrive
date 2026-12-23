@@ -312,9 +312,11 @@ html[data-theme="dark"] .brand-logo-light, html[data-theme="light"] .brand-logo-
 .context-new-btn { display: none; }
 .toolbar {
   flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 6px 20px 10px; min-height: 46px; flex-wrap: wrap;
+  padding: 6px 20px 10px; min-height: 46px; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+  scrollbar-width: none;
 }
-.toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.toolbar::-webkit-scrollbar { display: none; }
+.toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0; flex: 0 0 auto; }
 .selection-label { font-weight: 700; font-size: 13px; color: var(--text); padding: 0 6px; white-space: nowrap; }
 .toolbar .btn-ghost { height: 34px; padding: 0 10px; color: var(--text-2); font-weight: 600; font-size: 13px; }
 .toolbar .btn-ghost:hover { background: var(--surface-3); color: var(--text); }
@@ -833,6 +835,9 @@ html[data-theme="dark"] .preview-overlay { background: #08080a; }
   .preview-overlay .preview-header .btn .btn-label { display: none; }
 }
 .sidebar-head-mobile { display: none; }
+@media (max-width: 1500px) {
+  .selection-actions .btn span { display: none; }
+}
 .details-handle { display: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }

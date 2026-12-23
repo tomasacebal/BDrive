@@ -439,7 +439,7 @@ export function initDriveApp(root, bootstrap) {
       const canTrash = selected.every((it) => canManageItem(it));
       left.appendChild(h('span', { className: 'selection-label' }, `${selected.length} selected`));
       const mk = (label, iconName, onClick, { danger = false, title = '', disabled = false, cls = '' } = {}) => {
-        const b = h('button', { className: `btn btn-ghost btn-sm ${danger ? 'danger' : ''} ${cls}`.trim(), type: 'button', title: title || label, disabled }, icon(iconName, 17), h('span', {}, label));
+        const b = h('button', { className: `btn btn-ghost btn-sm ${danger ? 'danger' : ''} ${cls}`.trim(), type: 'button', title: title || label, 'aria-label': title || label, disabled }, icon(iconName, 17), h('span', {}, label));
         b.addEventListener('click', onClick);
         return b;
       };
