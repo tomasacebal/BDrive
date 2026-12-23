@@ -326,6 +326,7 @@ docs/                    Architecture, API, security, deployment, build, resourc
 - [Deployment](docs/DEPLOYMENT.md) — Docker Compose, systemd, reverse proxy, backups, upgrades.
 - [Building from source](docs/BUILD.md) — toolchains, Windows notes and verification.
 - [Footprint and resources](docs/RESOURCES.md) — binary/web size, memory, CPU and disk usage measurements.
+- [Releases](docs/RELEASES.md) - release artifacts, highlights and packaging instructions.
 
 ## Design boundaries
 

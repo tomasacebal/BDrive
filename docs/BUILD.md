@@ -108,6 +108,15 @@ The browser tests create a temporary data directory, start the built binary on a
 
   The official Linux/macOS release archives include a matching std-store and do not need this step. The repository's `.gitignore` excludes `.blood/` and build outputs, so the workaround never changes source or committed dependencies.
 
+## Packaging a release
+
+```powershell
+./scripts/build.ps1
+./scripts/package-release.ps1 -Version 0.1.0
+```
+
+The packaging script creates `bdrive-<version>-windows-x86_64.zip`, `bdrive-<version>-web.zip` and `SHA256SUMS.txt` under `dist/release/v<version>/`. See [RELEASES.md](RELEASES.md) for the release checklist and notes.
+
 ## Reproducibility and dependencies
 
 - `package.lock` pins the Blood package repository commit and content hashes. Do not edit `.blood/pkgs` or `package.lock` manually; run `blood pkg update` deliberately if you intend to move to a newer Blood revision, and re-run the full test suite.
