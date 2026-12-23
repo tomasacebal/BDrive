@@ -1,112 +1,107 @@
 # Building BDrive from Source
 
-BDrive targets **Blood 0.0.19**. The manifest (`package.blood`) and lockfile (`package.lock`) pin the `sql`, `sql.sqlite`, `http` and `zip` packages fetched from the Blood repository at the release tag.
+BDrive targets **Blood 0.0.19**. `package.blood` and `package.lock` pin the Blood packages used
+by the server (`sql`, `sql.sqlite`, `http`, `zip` and their transitive packages).
 
 ## Prerequisites
 
 | Platform | Requirements |
 |---|---|
-| Linux x86-64 | Blood 0.0.19 archive + its bundled `std-store`, Clang 16+, glibc 2.27+, x86-64-v3 CPU (AVX2). |
-| Linux arm64 | Blood 0.0.19 `linux-arm64` archive + std-store, Clang 16+, glibc 2.27+, Armv8.2 with dot product. |
-| macOS | Blood 0.0.19 `macos-arm64` archive, macOS 15+ on Apple Silicon, Xcode command line tools. |
-| Windows (experimental) | Blood 0.0.19 Windows ZIP, LLVM/Clang 16+, Visual Studio 2022 C++ Build Tools + Windows SDK, `lld-link` on PATH, PowerShell 5.1+. |
+| Linux x86-64 | Blood 0.0.19 archive with matching `std-store`, Clang 16+, glibc 2.27+, x86-64-v3 CPU (AVX2) |
+| Linux arm64 | Blood 0.0.19 `linux-arm64` archive with matching `std-store`, Clang 16+, glibc 2.27+, Armv8.2 with dot product |
+| macOS | Blood 0.0.19 `macos-arm64` archive, macOS 15+ on Apple Silicon, Xcode command line tools |
+| Windows (experimental) | Blood 0.0.19 Windows ZIP, LLVM/Clang 16+, Visual Studio 2022 C++ Build Tools and Windows SDK, `lld-link` on PATH, PowerShell 5.1+ |
 
-The Blood release archive contains the `blood` executable and a precompiled `std-store/`; keep them together. Install instructions and checksums are in the [Blood repository](https://github.com/anomalyco/blood).
+Keep the `blood` executable and its `std-store/` directory together. Release archives and
+checksums are listed in the [Blood repository](https://github.com/anomalyco/blood).
 
 ## Build
 
+Linux / macOS:
+
 ```sh
-# Linux / macOS
-export PATH="$HOME/.local/blood:$PATH"   # or wherever Blood is installed
-export BLOOD_CC=clang                    # if clang is not auto-detected
+export PATH="$HOME/.local/blood:$PATH"   # or the directory containing blood
+export BLOOD_CC=clang                    # optional if Clang is auto-detected
 blood pkg fetch
 blood build bdrive.main --release -o build/bdrive
 ```
 
+Windows PowerShell:
+
 ```powershell
-# Windows
 $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 $env:BLOOD_CC = "$env:LOCALAPPDATA\Programs\LLVM-21.1.8\bin\clang.exe"
 blood pkg fetch
 blood build bdrive.main --release -o build\bdrive.exe
 ```
 
-Helper scripts: `scripts/build.sh`, `scripts/build.ps1`, `scripts/dev.ps1`.
-
-The build needs network access once for `blood pkg fetch`; afterwards `.blood/pkgs` is cached locally. `web/` is not compiled and ships beside the executable.
+Helper scripts: `scripts/build.sh`, `scripts/build.ps1`, `scripts/dev.ps1`. The build needs
+network access once for `blood pkg fetch`; afterwards `.blood/pkgs` is cached locally. `web/` is
+not compiled and ships beside the executable.
 
 ## Run
 
 ```sh
 BDRIVE_DATA_DIR=./data BDRIVE_WEB_DIR=./web BDRIVE_PORT=8080 ./build/bdrive
-# open http://127.0.0.1:8080
 ```
 
-Windows:
+Or configure a deployment with the CLI:
 
-```powershell
-$env:BDRIVE_DATA_DIR = "data"; $env:BDRIVE_WEB_DIR = "web"; $env:BDRIVE_PORT = "8080"
-.\build\bdrive.exe
+```sh
+./build/bdrive setup --port 8080 --url http://127.0.0.1:8080 --tunnel none
+./build/bdrive serve --config bdrive.env
 ```
+
+On Windows use `build\bdrive.exe` and the equivalent PowerShell syntax.
 
 ## Tests and quality gates
 
+CI runs these checks on every push to `main` and every pull request; see
+[.github/workflows/ci.yml](../.github/workflows/ci.yml).
+
 ```sh
-blood test                    # Blood unit + integration tests (native engine)
-blood check                   # type/ownership/effects verification
-blood lint                    # style and naming lints
+blood check                  # type/ownership/effects verification
+blood lint src               # lint application sources (exit 0 required)
+blood test                   # 21 native domain/integration tests
+blood build bdrive.main --release -o build/bdrive
 ```
 
-End-to-end and performance scripts:
+End-to-end, browser, stress and measurement scripts:
 
 ```sh
-# REST API end-to-end tests against a fresh instance
-node tests/api_e2e.mjs http://127.0.0.1:8080
+# REST API E2E (125 assertions) against a fresh server on port 18090
+BDRIVE_PORT=18090 BDRIVE_DATA_DIR=./tmp-api-data BDRIVE_WEB_DIR=./web ./build/bdrive &
+node tests/api_e2e.mjs http://127.0.0.1:18090
 
-# Resumable/parallel transfer protocol end-to-end tests against a fresh instance
-node tests/transfer_e2e.mjs http://127.0.0.1:8080
+# Transfer protocol E2E (42 assertions) against another fresh server on port 18091
+BDRIVE_PORT=18091 BDRIVE_DATA_DIR=./tmp-transfer-data BDRIVE_WEB_DIR=./web ./build/bdrive &
+node tests/transfer_e2e.mjs http://127.0.0.1:18091
 
-# Browser E2E (Python 3 + Playwright with Chromium installed)
+# Native CLI E2E (26 checks; self-boots the binary)
+node tests/cli_e2e.mjs --binary build/bdrive
+
+# Browser suites (test-only Python dependency pinned in tests/requirements.txt)
+python -m pip install -r tests/requirements.txt
+python -m playwright install chromium
 python tests/e2e_browser.py
-
-# Advanced browser E2E: Settings, virtualization, cache and reload-resumable uploads
 python tests/e2e_advanced.py
 
-# Reproducible performance benchmark (server throughput, latency, concurrency, resources)
-node scripts/benchmark.mjs --binary build/bdrive.exe --label current --json-out bench-current.json
+# Sustained mixed-load stress test (self-boots the binary)
+node tests/stress.mjs --duration 12 --workers 12 --seed-items 120 --max-rss-mib 192
 
-# Web benchmark: Core Web Vitals, large-directory rendering and interactions (4x CPU throttle)
-python scripts/benchmark_web.py --binary build/bdrive.exe --label current --json-out web-current.json
-
-# Native CLI test (setup, generated password, env/cloudflared files, serve --config, auto ./bdrive.env)
-node tests/cli_e2e.mjs
-
-# Sustained mixed-load stress test (self-boots the binary; checks 5xx, integrity, RSS/CPU, cleanup)
-node tests/stress.mjs --duration 12 --workers 12 --seed-items 120 --max-rss-mib 192 --json-out docs/benchmarks/stress-current.json
-
-# Footprint measurement (binary/web size, idle RSS/CPU, disk overhead)
+# Measurements
+node scripts/benchmark.mjs --binary build/bdrive --label current --dir-items 1000 --iterations 15
+python scripts/benchmark_web.py --binary build/bdrive --label current --dir-items 500
 node scripts/measure-footprint.mjs --json-out docs/benchmarks/footprint-current.json
 ```
 
-The browser tests create a temporary data directory, start the built binary on a free port, and drive Chromium through setup, uploads, previews, editing, versions, sharing, public links, admin user management, trash, mobile layout, Settings/Cloudflare mode, virtualized large folders and reload-resumable uploads.
+On Windows use `build\bdrive.exe` and `node tests/cli_e2e.mjs` without `--binary` (it defaults
+to `build\bdrive.exe`).
 
-## Windows experimental notes
-
-- Blood for Windows is experimental in 0.0.19. Native builds require Clang, `lld-link`, MSVC libraries and the Windows SDK. Setting `BLOOD_CC` to the full path of `clang.exe` avoids PATH discovery issues.
-- **Stale bundled std-store workaround:** some Windows 0.0.19 archives were assembled with a std-store slightly older than the public `v0.0.19` package sources (for example `std.url.View` vs `std.url.UrlView`). If `blood test`/`blood build` reports an `unbound_name` inside `.blood/pkgs/.../client/*.blood` such as `std.url.UrlView`, build a matching std-store from the matching Blood source checkout and point `BLOOD_STD_STORE` at it:
-
-  ```powershell
-  git clone --depth 1 --branch v0.0.19 https://github.com/anomalyco/blood.git C:\src\blood
-  Push-Location C:\src\blood
-  blood build --std-store C:\src\blood-stdstore
-  Pop-Location
-  $env:BLOOD_STD_STORE = "C:\src\blood-stdstore"
-  Remove-Item -Recurse -Force .blood\pkgs   # let the next command remount packages
-  blood pkg fetch
-  blood test
-  ```
-
-  The official Linux/macOS release archives include a matching std-store and do not need this step. The repository's `.gitignore` excludes `.blood/` and build outputs, so the workaround never changes source or committed dependencies.
+Why `blood lint src`: the unfiltered `blood lint` command also reports advice diagnostics from
+pinned third-party Blood packages. `blood lint src` checks BDrive's own sources and exits zero.
+`blood-lint.json` intentionally allows only `silent_catch` (central HTTP error boundary/startup
+cleanup) and `swappable_str_params` (admin user-creation request shape).
 
 ## Packaging a release
 
@@ -115,18 +110,50 @@ The browser tests create a temporary data directory, start the built binary on a
 ./scripts/package-release.ps1 -Version 0.1.0
 ```
 
-The packaging script creates `bdrive-<version>-windows-x86_64.zip`, `bdrive-<version>-web.zip` and `SHA256SUMS.txt` under `dist/release/v<version>/`. See [RELEASES.md](RELEASES.md) for the release checklist and notes.
+The script writes to `dist/release/v<version>/`:
 
-## Reproducibility and dependencies
+- `bdrive-<version>-windows-x86_64.zip`: binary, `web/`, `deploy/`, `docs/`, `third_party/` and project documents;
+- `bdrive-<version>-web.zip`: drop-in `web/` assets;
+- `SHA256SUMS.txt`: SHA-256 checksums.
 
-- `package.lock` pins the Blood package repository commit and content hashes. Do not edit `.blood/pkgs` or `package.lock` manually; run `blood pkg update` deliberately if you intend to move to a newer Blood revision, and re-run the full test suite.
-- The Dockerfile verifies the Blood release archive SHA-256 before extracting it.
-- There are no npm, PyPI or other runtime dependencies in the shipped application. The Playwright Python package is needed only to run the optional browser E2E test.
+On tags matching `v*`, [.github/workflows/release.yml](../.github/workflows/release.yml) builds
+a Linux x86-64 binary with Blood 0.0.19 and uploads Linux/web archives and checksums to the
+GitHub release. GitHub source archives are generated automatically. See
+[RELEASES.md](RELEASES.md) for release notes and artifact details.
 
-## Project hygiene
+## Windows experimental notes
 
-- Keep `src/*.blood` modules focused; domain logic belongs in `files.blood`, `shares.blood`, `uploads.blood`, `archives.blood`, `auth.blood`, `access.blood`, `users.blood`, `storage.blood`, `db.blood` and `util.blood`.
-- Frontend code is plain ES modules under `web/`; no build step is required and no inline script or remote asset may be introduced (the CSP forbids it).
-- After changing the schema, update `SCHEMA_SQL` and row structs in `db.blood`; migrations should remain additive and idempotent for existing data directories.
-- After changing API routes, update `docs/API.md` and the route id constants in `api.blood`.
-- `blood-lint.json` intentionally allows two rules: `silent_catch` (the central HTTP error boundary in `dispatch_api` and startup cleanup log failures and return generic responses without leaking internals) and `swappable_str_params` (the admin user-creation helper mirrors the typed API request fields). All other lint advice and warnings should stay clean.
+- Blood for Windows is experimental in 0.0.19. Builds need Clang, `lld-link`, MSVC libraries and
+  the Windows SDK. Setting `BLOOD_CC` to the full path of `clang.exe` avoids PATH issues.
+- **Stale bundled std-store workaround:** some Windows 0.0.19 archives were assembled with a
+  std-store slightly older than the public `v0.0.19` package sources (for example
+  `std.url.View` vs `std.url.UrlView`). If `blood test` or `blood build` reports an
+  `unbound_name` in `.blood/pkgs/.../client/*.blood`, build a matching std-store from the
+  matching Blood source checkout and point `BLOOD_STD_STORE` at it:
+
+  ```powershell
+  git clone --depth 1 --branch v0.0.19 https://github.com/anomalyco/blood.git C:\src\blood
+  Push-Location C:\src\blood
+  blood build --std-store C:\src\blood-stdstore
+  Pop-Location
+  $env:BLOOD_STD_STORE = "C:\src\blood-stdstore"
+  Remove-Item -Recurse -Force .blood\pkgs
+  blood pkg fetch
+  blood test
+  ```
+
+  Linux/macOS release archives include a matching std-store. `.gitignore` excludes `.blood/`
+  and build outputs, so the workaround never changes committed files.
+
+## Dependencies and reproducible builds
+
+- `package.lock` pins the Blood package repository commit and content hashes. Do not edit
+  `.blood/pkgs` or `package.lock` manually; use `blood pkg update` deliberately and re-run all
+  gates.
+- The Dockerfile, CI and release workflow download Blood `0.0.19` and verify its SHA-256 before
+  extracting it.
+- There are no runtime dependencies outside the compiled binary and static `web/` files. The
+  only test dependency is Playwright, pinned in `tests/requirements.txt`; it is not shipped in
+  release archives.
+- Existing data directories are upgraded in place by additive SQLite migrations. Schema changes
+  must keep `SCHEMA_SQL` and row structs in `src/db.blood` consistent and include a migration test.

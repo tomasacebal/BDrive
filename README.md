@@ -1,333 +1,254 @@
 # BDrive
 
-**BDrive** is a self-hosted, Google Drive–style cloud storage application written in [Blood](https://github.com/anomalyco/blood), Anomaly's native systems language. It pairs a native Blood backend (HTTP server, SQLite persistence, filesystem blob store, Argon2id password hashing, ZIP archives) with a zero-build, dependency-free browser client that follows Drive's interaction model while using BDrive's own crimson and burgundy identity.
+BDrive is a self-hosted file storage server written in [Blood](https://github.com/anomalyco/blood), Anomaly's native systems language. It pairs a native Blood backend (HTTP server, SQLite metadata, filesystem blob store, Argon2id authentication, ZIP archives) with a dependency-free browser client served by the same process.
 
-> **Status:** Blood 0.0.19 is pre-alpha and its standard-library cryptography is explicitly marked unaudited by the Blood project. BDrive ships with TLS terminated at a reverse proxy (Caddy), strict security headers, Argon2id password hashing, opaque sessions and a comprehensive test suite; read [docs/SECURITY.md](docs/SECURITY.md) before exposing it to the public internet.
+The server compiles to a single native executable. Production deployment requires only the executable, the static `web/` directory and a writable data directory; there is no Node.js runtime, external database server, cache or CDN.
 
-![BDrive brand](assets/PREVIEW.png)
+> **Status:** Blood 0.0.19 is pre-alpha and its standard-library cryptography is marked unaudited by the Blood project. BDrive terminates TLS in a reverse proxy and follows the security model in [SECURITY.md](SECURITY.md) and [docs/SECURITY.md](docs/SECURITY.md). Review those documents before exposing an instance to the public internet.
+
+![BDrive preview](assets/PREVIEW.png)
 
 | My Drive (light) | My Drive (dark) |
 |---|---|
-| ![BDrive light](docs/screenshots/drive-light.png) | ![BDrive dark](docs/screenshots/drive-dark.png) |
-| **Details & version history** | **Sharing & links** |
+| ![My Drive light](docs/screenshots/drive-light.png) | ![My Drive dark](docs/screenshots/drive-dark.png) |
+| **Details and version history** | **Sharing and links** |
 | ![Details panel](docs/screenshots/details-versions.png) | ![Share dialog](docs/screenshots/share-modal.png) |
 | **Public share page** | **Admin console** |
 | ![Public share page](docs/screenshots/public-share.png) | ![Admin console](docs/screenshots/admin.png) |
 
 ## Features
 
-- **Drive navigation:** My Drive, Shared with me, Recent, Starred, Trash, nested folder breadcrumbs, list and grid views, and a Settings view for deployment mode and transfer tuning.
-- **Files & folders:** create folders, drag-and-drop uploads with per-file progress, folder uploads, download (including folder ZIP archives), rename, duplicate, move, star, trash, restore and permanent deletion.
-- **Transfers:** resumable, integrity-verified chunked uploads with configurable chunk size (64 KiB to `min(BDRIVE_MAX_REQUEST_BYTES, 4 MiB)`), bounded parallel chunk workers, exponential-backoff retries, idempotent session init/complete, staging cleanup and IndexedDB persistence that resumes interrupted uploads after network drops or page reloads. Downloads stream through bounded 2 MiB Range windows (with retries) and write directly to disk for large files via the File System Access API when available; video/audio use native Range streaming.
-- **Cloudflare Tunnel mode:** an optional deployment profile in Settings (Standard or Cloudflare Tunnel) with 512 KiB chunks, four parallel chunks, five retries and full resume/integrity support, keeping every request comfortably below Cloudflare request limits. Administrators can persist the profile or custom tuning as the instance default.
-- **Large directories & caching:** virtualized list (row windowing + spacers) and grid (visible-card absolute positioning), in-place selection updates, a short-lived view cache that avoids redundant requests on back navigation, lazy-loaded route modules and deduplicated quota refreshes.
-- **Performance:** request-scoped access/metadata caching removes N+1 SQL queries from listings, search, trash/shared/recent views, archives and activity; composite SQLite indexes back hot lookups; startup + periodic 60-second cleanup reaps expired upload staging and archives.
-- **Search:** name search plus advanced filters for type, owner, modified date, size, starred state and trash.
-- **Previews & editing:** image, video, audio, PDF and text previews; a browser text editor that saves every edit as a new version.
-- **Sharing & permissions:** share with BDrive users as viewer, editor or admin; public and restricted links with viewer or editor scope, optional expiry, and revocation. Folder permissions inherit through the hierarchy.
-- **Details, versions & activity:** details panel with properties, sharing summary, activity history and version history (download or restore any version).
-- **Auth & administration:** first-run setup, secure cookie sessions, login throttling, per-user storage quotas, admin console with instance stats and user management (create, edit, role, quota, disable, password reset, delete).
-- **UI:** responsive layout, light and dark modes, keyboard shortcuts, context menus, multi-selection and accessible controls.
-- **Self-hosted:** single native executable, embedded SQLite metadata, filesystem blobs, Docker image, Compose stack with automatic HTTPS, systemd unit and reverse-proxy examples. No external CDN, telemetry, or cloud dependency.
+- **Drive workspace:** My Drive, Shared with me, Recent, Starred, Trash, nested folder breadcrumbs, list and grid views, search with advanced filters, multi-selection, keyboard shortcuts, light/dark themes and responsive layout.
+- **Files and folders:** folder creation, drag-and-drop and folder uploads, downloads (including folder ZIP archives), rename, duplicate, move, star, trash, restore and permanent deletion.
+- **Versions:** immutable content versions for replacements, text edits and restores; version download and restore from the details panel.
+- **Sharing and permissions:** direct user shares as viewer, editor or admin; public and restricted links with viewer or editor scope, optional expiry and revocation; inherited folder permissions.
+- **Previews and editing:** image, video, audio, PDF and text previews; browser text editor that saves each save as a new version.
+- **Resumable transfers:** configurable chunk sizes (64 KiB to `min(BDRIVE_MAX_REQUEST_BYTES, 4 MiB)`), parallel chunk uploads, SHA-256 per chunk and whole-file verification, exponential-backoff retries, idempotent completion, IndexedDB resume after reload and automatic expired-session cleanup.
+- **Cloudflare Tunnel mode:** deployment profile with 512 KiB chunks, four parallel chunks, five retries and persisted defaults, keeping requests well below Cloudflare body limits.
+- **Streaming downloads:** bounded 2 MiB Range windows with retries, direct-to-disk writes through the File System Access API for large files when available, and native Range streaming for audio/video.
+- **Administration and CLI:** first-run setup, secure cookie sessions, login throttling, per-user quotas, admin user management and activity feed; native `bdrive setup`/`bdrive serve` CLI with generated first-admin password, env config and optional Cloudflare ingress file.
+- **Single-node deployment:** embedded SQLite (WAL), filesystem blobs, Docker image, Compose stack with Caddy, systemd unit and reverse-proxy examples.
 
-## Quick start (Docker Compose, HTTPS via Caddy)
+## Architecture
+
+```text
+Browser (plain ES modules: app.js, drive.js, preview.js, share.js, admin.js, settings.js)
+   |  same-origin fetch, session cookie, X-BDrive-Request, optional X-BDrive-Share-Token
+   v
+Native Blood HTTP server (pkg/http)
+   |- ApiService: routes, CSRF/origin check, static assets, JSON/errors, security headers
+   |- auth.blood       Argon2id, sessions, cookies, principals, login throttling
+   |- access.blood     effective roles and hierarchy rules (+ access_cache.blood per request)
+   |- files.blood      browse, create, copy, move, trash, versions, search
+   |- shares.blood     user shares, public/restricted links
+   |- uploads.blood    resumable sessions; upload_chunks.blood indexed chunks and completion
+   |- archives.blood   folder ZIP generation and temporary archives
+   |- users.blood      admin, account settings, activity feeds
+   |- storage.blood    blob paths, range reads, SHA-256 verification, quotas
+   |- settings.blood   deployment profiles and transfer settings
+   |- cli*.blood       setup/serve CLI, env-file parsing
+   |- db.blood         schema, additive migrations, queries
+   v
+SQLite ($BDRIVE_DATA_DIR/bdrive.db)  +  immutable blobs ($BDRIVE_DATA_DIR/blobs/<id>)
+```
+
+The request path is handled by a single-threaded Blood reactor. Entry points, upload sessions and settings updates use SQLite write transactions; user names never become filesystem paths. Detailed design and decisions are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/adr](docs/adr/README.md).
+
+## Requirements
+
+**Runtime:** the compiled binary, `web/` assets and a writable data directory. Supported browser: a current browser with ES modules, `fetch`, cookies and IndexedDB (for upload resume).
+
+**Build:** Blood 0.0.19 with its matching std-store, Clang 16+ and platform toolchain:
+
+| Platform | Requirements |
+|---|---|
+| Linux x86-64 | Blood 0.0.19 archive, Clang 16+, glibc 2.27+, x86-64-v3 (AVX2) |
+| Linux arm64 | Blood 0.0.19 archive, Clang 16+, glibc 2.27+, Armv8.2 with dot product |
+| macOS | Blood 0.0.19 `macos-arm64` archive, macOS 15+ on Apple Silicon, Xcode CLI tools |
+| Windows (experimental) | Blood 0.0.19 Windows ZIP, LLVM/Clang 16+, Visual Studio C++ Build Tools + Windows SDK, PowerShell 5.1+ |
+
+See [docs/BUILD.md](docs/BUILD.md) for download/build details and the Windows stale std-store workaround.
+
+## Installation
+
+### Prebuilt release
+
+Published releases are listed at <https://github.com/tomasacebal/BDrive/releases>. The `v0.1.0` archive is a Windows x86-64 experimental bundle containing `bdrive.exe`, `web/`, `deploy/`, docs and notices. Future `v*` tags run `.github/workflows/release.yml`, which builds Linux x86-64 and web-only archives with Blood 0.0.19; GitHub also generates source archives.
+
+### Docker Compose with Caddy
+
+Requires Docker Engine 24+ with Compose v2. Ports 80/443 must be reachable; `BDRIVE_DOMAIN` defaults to `localhost` with Caddy's internal CA.
 
 ```sh
-# Optional: point a real hostname at this machine and let Caddy obtain a certificate
-export BDRIVE_DOMAIN=drive.example.com       # defaults to localhost (internal CA)
-docker compose up -d --build
+BDRIVE_DOMAIN=drive.example.com docker compose up -d --build
 docker compose logs -f bdrive
 ```
 
-Open `https://$BDRIVE_DOMAIN` (or `https://localhost`), create the administrator account in the first-run wizard, and start uploading.
+Caddy terminates HTTPS; BDrive is not published to the host. State lives in the `bdrive-data` volume.
 
-- Data lives in the `bdrive-data` volume (`/data`: `bdrive.db`, `blobs/`, `tmp/archives/`).
-- Back up that volume; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#backup-and-restore).
-- To run BDrive without Caddy for local evaluation, expose port 8080 in `docker-compose.yml` or run the binary directly (below) and open `http://127.0.0.1:8080`.
-
-## CLI setup (recommended)
-
-The native binary includes a setup CLI; no Node.js or Python is needed at runtime:
+### Build from source
 
 ```sh
-# Standard deployment: writes ./bdrive.env, creates the first admin with a generated password
-./build/bdrive setup --port 8080 --url http://127.0.0.1:8080 --tunnel none
-
-# Cloudflare Tunnel mode: writes ./bdrive.env + ./cloudflared-config.yml and persists the Cloudflare profile
-./build/bdrive setup --port 8080 --url https://drive.example.com --tunnel cloudflare \
-  --email admin@example.com --name "Admin"
-
-# Start using the generated config (./bdrive.env is auto-loaded when running in that directory)
-./build/bdrive serve --config bdrive.env
-
-# Or from any directory:
-BDRIVE_ENV_FILE=/etc/bdrive/bdrive.env /opt/bdrive/bdrive
-```
-
-- `bdrive setup` validates options, writes an atomic env file, creates the data directory and SQLite schema, creates the first administrator with an Argon2id-hashed password and creates nothing else if the data directory already has users.
-- The generated password is printed once (or included in `--json` output) and is **never stored** in the env file.
-- In Cloudflare mode it also writes a ready-to-edit `cloudflared-config.yml` with the public hostname and `http://127.0.0.1:<port>` origin; it sets `BDRIVE_DEPLOYMENT_MODE=cloudflare`, `BDRIVE_TUNNEL_MODE=cloudflare`, `BDRIVE_COOKIE_SECURE=true` and the Cloudflare chunk/retry defaults.
-- Flags: `--port`, `--host`, `--data-dir`, `--web-dir`, `--url`, `--tunnel <cloudflare|none>` (plus `--cloudflare-tunnel` / `--no-tunnel`), `--email`, `--name`, `--password` (optional override), `--env-file`, `--cloudflared-config`, `--force` (overwrite config files), `--json`. `bdrive help` / `bdrive version` are also available.
-- `bdrive serve` accepts `--config <file>`, `--no-config`, `--port`, `--host`, `--data-dir`, `--web-dir`; priority is CLI flags > process environment > config file > defaults. A process `BDRIVE_ENV_FILE` overrides the default `./bdrive.env` lookup.
-
-## Run locally from source
-
-### Linux / macOS
-
-Prerequisites: Blood 0.0.19 (Linux x86-64-v3, Linux arm64, or macOS 15+ arm64), Clang 16+.
-
-```sh
-sh scripts/build.sh
+blood pkg fetch
+blood build bdrive.main --release -o build/bdrive
 BDRIVE_DATA_DIR=./data BDRIVE_WEB_DIR=./web ./build/bdrive
 # open http://127.0.0.1:8080
 ```
 
-### Windows (experimental Blood target)
+On Windows use `./scripts/build.ps1` and run `build\bdrive.exe`. See [docs/BUILD.md](docs/BUILD.md).
 
-Prerequisites: Blood 0.0.19 (Windows experimental ZIP), LLVM/Clang 16+, Visual Studio C++ Build Tools 2022 and Windows SDK, PowerShell 5.1+.
+## CLI setup
 
-```powershell
-./scripts/build.ps1
-$env:BDRIVE_DATA_DIR = "data"; $env:BDRIVE_WEB_DIR = "web"
-./build/bdrive.exe
+The native binary includes a setup CLI:
+
+```sh
+# Standard mode: writes ./bdrive.env, creates the first admin with a generated password
+./build/bdrive setup --port 8080 --url http://127.0.0.1:8080 --tunnel none
+
+# Cloudflare Tunnel mode: writes ./bdrive.env + ./cloudflared-config.yml
+./build/bdrive setup --port 8080 --url https://drive.example.com --tunnel cloudflare \
+  --email admin@example.com --name "Admin"
+
+# Start with the generated config (./bdrive.env is auto-loaded in the current directory)
+./build/bdrive serve --config bdrive.env
+
+# Or explicitly from any directory
+BDRIVE_ENV_FILE=/etc/bdrive/bdrive.env /opt/bdrive/bdrive
 ```
 
-See [docs/BUILD.md](docs/BUILD.md) for details, including the `BLOOD_STD_STORE` workaround when an installed Windows Blood store predates the release packages.
+`bdrive setup` validates options, writes the env file atomically, initializes storage and SQLite, creates the first administrator with an Argon2id-hashed password printed once (never stored in the env file), and persists the transfer profile. In Cloudflare mode it also writes a tunnel ingress template. It refuses to run against an already-initialized data directory and does not overwrite existing config files without `--force`.
+
+Setup flags: `--port`, `--host`, `--data-dir`, `--web-dir`, `--url`, `--tunnel <cloudflare|none>` (`--cloudflare-tunnel`, `--no-tunnel`), `--email`, `--name`, `--password`, `--env-file`, `--cloudflared-config`, `--force`, `--json`.
+
+Serve flags: `--config <file>`, `--no-config`, `--port`, `--host`, `--data-dir`, `--web-dir`. Precedence: CLI flags > process environment > config file > defaults. `bdrive help` and `bdrive version` are also available.
 
 ## Configuration
 
 | Variable | Default | Description |
 |---|---|---|
-| `BDRIVE_HOST` | `127.0.0.1` | Bind address. Set `0.0.0.0` inside a container. |
-| `BDRIVE_PORT` | `8080` | Listen port. |
-| `BDRIVE_DATA_DIR` | `data` | SQLite database, blob files and temporary archive files. |
-| `BDRIVE_WEB_DIR` | `web` | Directory containing `index.html`, JS modules, `styles.css`, `static/`. |
-| `BDRIVE_COOKIE_SECURE` | unset | Set `true` to force the `Secure` cookie attribute. HTTPS is also detected from `X-Forwarded-Proto: https`. |
-| `BDRIVE_MAX_FILE_BYTES` | `2147483648` (2 GiB) | Maximum single-file size. Quotas can lower the effective cap. |
-| `BDRIVE_MAX_REQUEST_BYTES` | `1048576` (1 MiB) | HTTP request body limit (clamped 64 KiB–16 MiB). Upload chunks are capped at `min(this, 4 MiB)`. Keep at ≤ 1 MiB for Cloudflare Tunnel mode. |
-| `BDRIVE_DEPLOYMENT_MODE` | `standard` | Initial transfer profile (`standard` or `cloudflare`). Administrators can change and persist it at runtime in **Settings → Deployment mode**. |
-| `BDRIVE_PUBLIC_URL` | empty | Public URL written by `bdrive setup`; shown in Settings and `GET /api/settings`. |
-| `BDRIVE_TUNNEL_MODE` | `none` | Tunnel mode marker written by `bdrive setup` (`none` or `cloudflare`). |
-| `BDRIVE_ENV_FILE` | `./bdrive.env` if present | Config file loaded by `bdrive serve`; real environment variables override file values and CLI flags override both. |
+| `BDRIVE_HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` only inside a container or private network behind a proxy. |
+| `BDRIVE_PORT` | `8080` | Listening port (1-65535). |
+| `BDRIVE_DATA_DIR` | `data` | SQLite database, blobs and temporary archives. |
+| `BDRIVE_WEB_DIR` | `web` | Directory containing `index.html`, JS modules, `styles.css` and `static/`. |
+| `BDRIVE_COOKIE_SECURE` | auto | `true` forces `Secure` cookies; HTTPS is also detected from `X-Forwarded-Proto: https`. |
+| `BDRIVE_MAX_FILE_BYTES` | `2147483648` (2 GiB) | Per-file size limit; quotas can lower the effective limit. |
+| `BDRIVE_MAX_REQUEST_BYTES` | `1048576` (1 MiB) | HTTP request body cap (64 KiB-16 MiB); upload chunks are capped at `min(this, 4 MiB)`. Keep at or below 1 MiB for Cloudflare Tunnel. |
+| `BDRIVE_DEPLOYMENT_MODE` | `standard` | Initial transfer profile (`standard` or `cloudflare`); admins can change and persist it in Settings. |
+| `BDRIVE_PUBLIC_URL` | empty | Public URL recorded by `bdrive setup`; exposed in Settings and `GET /api/settings`. |
+| `BDRIVE_TUNNEL_MODE` | `none` | Tunnel marker recorded by `bdrive setup` (`none` or `cloudflare`). |
+| `BDRIVE_ENV_FILE` | `./bdrive.env` if present | Config file loaded by `bdrive serve`; overridden by `--config` or disabled with `--no-config`. |
 
-### Cloudflare Tunnel deployment (optional)
+Example file: [deploy/bdrive.env.example](deploy/bdrive.env.example).
 
-Run BDrive on loopback (`BDRIVE_HOST=127.0.0.1`, `BDRIVE_COOKIE_SECURE=true`) and route a Cloudflare Tunnel to `http://127.0.0.1:8080` using [deploy/cloudflared-config.yml.example](deploy/cloudflared-config.yml.example). Then open **Settings → Deployment mode**, choose **Cloudflare Tunnel** and save it as the instance default (or call `PATCH /api/settings` as an administrator). See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#option-c--cloudflare-tunnel-optional-mode) for the full walkthrough.
+### Storage layout
 
-## First-run and accounts
+```text
+$BDRIVE_DATA_DIR/
+  bdrive.db          SQLite metadata (WAL/SHM companions while running)
+  blobs/             immutable content blobs named by 128-bit random ids
+  tmp/archives/      temporary folder ZIP downloads (1 hour TTL)
+```
 
-1. On a fresh database, `/` shows the **Welcome to BDrive** wizard. The first account is always an administrator.
-2. Administrators create accounts in **Admin console → Users**, setting role, quota (GB) and a temporary password.
-3. Users sign in at `/`; there is no open self-registration.
-4. Share links open at `/s/<token>`. Restricted links require a signed-in BDrive account; public links work anonymously. Editor links allow uploading, folder creation, renaming and text edits within the shared scope only.
+Metadata and blobs must be backed up together. Quota usage counts all versions owned by a user, including files in trash; permanent deletion frees blobs. Upload sessions reserve a staging blob until completion or expiry (24 h TTL); expired sessions are cleaned at startup, on upload operations and by the 60-second server tick. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#backup-and-restore).
 
-## Storage and quotas
+## Cloudflare Tunnel
 
-- Metadata is stored in SQLite (`$BDRIVE_DATA_DIR/bdrive.db`) with foreign keys and WAL journaling.
-- File content is stored in `$BDRIVE_DATA_DIR/blobs/<random-id>`. User-supplied names never become paths.
-- Every content write creates an immutable version. Replacing a file, text editing, restoring an older version, uploading a new version and copy-on-write duplicates all produce new blobs and version rows.
-- Quota usage for an owner is the sum of all version bytes of files they own, including trashed files. Permanently deleting content or a user frees storage.
-- Folder downloads are assembled as an uncompressed ZIP (limits: 2,000 files, 128 MiB) and served through the same access-controlled chunk endpoint; archives expire after one hour.
+1. Run BDrive on loopback (`BDRIVE_HOST=127.0.0.1`, `BDRIVE_COOKIE_SECURE=true`) behind `cloudflared`; do not expose port 8080 publicly.
+2. Create and route the tunnel using [deploy/cloudflared-config.yml.example](deploy/cloudflared-config.yml.example) as a starting point.
+3. Run `bdrive setup --url https://your-hostname --tunnel cloudflare`, or open **Settings -> Deployment mode** as an administrator and choose **Cloudflare Tunnel**. The profile uses 512 KiB chunks, four parallel chunks and five retries; settings are persisted in SQLite and advertised by `GET /api/settings`.
+4. Keep `BDRIVE_MAX_REQUEST_BYTES` at or below 1 MiB. The server enforces body and chunk limits independently of Cloudflare.
+
+Full deployment options, backups, upgrades and troubleshooting are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+## Usage
+
+- On a fresh database, open `/` and complete setup in the browser, or run `bdrive setup` to create the first administrator and print the generated password.
+- Administrators create additional users in **Admin console -> Users**, assigning role, storage quota and a temporary password. There is no public registration.
+- Share links open at `/s/<token>`. Restricted links require a signed-in account; public links work anonymously. Editor links can upload, create folders, edit text and rename within the shared scope only.
+- Uploads choose chunks automatically based on the active settings; progress, retry and resume state appear in the uploads panel. Downloads stream in Range windows.
+
+API endpoints and payloads are documented in [docs/API.md](docs/API.md). Existing data directories are upgraded in place through additive SQLite migrations.
 
 ## Testing
 
 ```sh
-# Blood unit and domain tests (native)
+# Native domain/integration tests (21 tests)
+blood check
+blood lint src
 blood test
 
-# REST API end-to-end test against a fresh instance (125 assertions)
-BDRIVE_PORT=8090 BDRIVE_DATA_DIR=./tmp-test-data BDRIVE_WEB_DIR=./web ./build/bdrive &
-node tests/api_e2e.mjs http://127.0.0.1:8090
+# Build release binary
+blood build bdrive.main --release -o build/bdrive
 
-# Resumable/parallel transfer protocol E2E against another fresh instance (42 assertions)
-BDRIVE_PORT=8091 BDRIVE_DATA_DIR=./tmp-test-data2 BDRIVE_WEB_DIR=./web ./build/bdrive &
-node tests/transfer_e2e.mjs http://127.0.0.1:8091
+# API E2E (125 assertions) against a fresh server on port 18090
+BDRIVE_PORT=18090 BDRIVE_DATA_DIR=./tmp-api-data BDRIVE_WEB_DIR=./web ./build/bdrive &
+node tests/api_e2e.mjs http://127.0.0.1:18090
 
-# Browser end-to-end test (Python Playwright + installed Chromium); boots its own server
+# Transfer protocol E2E (42 assertions) against another fresh server on port 18091
+BDRIVE_PORT=18091 BDRIVE_DATA_DIR=./tmp-transfer-data BDRIVE_WEB_DIR=./web ./build/bdrive &
+node tests/transfer_e2e.mjs http://127.0.0.1:18091
+
+# CLI E2E (26 checks; self-boots the binary)
+node tests/cli_e2e.mjs --binary build/bdrive
+
+# Browser E2E and advanced browser E2E
+python -m pip install -r tests/requirements.txt
+python -m playwright install chromium
 python tests/e2e_browser.py
-
-# Native CLI end-to-end test (setup, env/cloudflared files, login, serve with config)
-node tests/cli_e2e.mjs
-
-# Advanced browser E2E: Settings/Cloudflare mode, virtualization, view cache, reload-resumable uploads
 python tests/e2e_advanced.py
 
-# Sustained mixed-load stress test (self-boots the built binary, checks 5xx/integrity/RSS/CPU/cleanup)
-node tests/stress.mjs --duration 12 --workers 12 --seed-items 120 --max-rss-mib 192 --json-out docs/benchmarks/stress-current.json
+# Sustained mixed-load stress test
+node tests/stress.mjs --duration 12 --workers 12 --seed-items 120 --max-rss-mib 192
 ```
 
-The browser tests create temporary data directories, start the built binary on free ports, and drive Chromium through setup, uploads, previews, editing, version restore, sharing, public links, admin user management, trash, mobile layout, Settings, virtualized 190-item folders, cache behavior and upload recovery after a mid-transfer reload. The stress test also creates its own temporary data directory and removes it when finished.
+On Windows use `build\bdrive.exe` and the equivalent PowerShell commands. CI runs the same quality gates on Linux, including API/transfer/CLI/stress/browser tests and a Docker build/health smoke test; see [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
-## Footprint and resource usage
+## Performance and footprint
 
-Measured on the final Blood release binary and documented in detail in [docs/RESOURCES.md](docs/RESOURCES.md) (raw JSON: [footprint-current.json](docs/benchmarks/footprint-current.json)).
+All figures below are measured on the stated hardware; raw JSON and methodology are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/benchmarks](docs/benchmarks/). No theoretical or extrapolated throughput is presented as measured data.
 
-| Resource | Measured value |
-|---|---:|
-| Server executable (`build/bdrive.exe`) | 7,084,544 bytes = **6.76 MiB** |
-| Web assets (31 files: JS, CSS, HTML, static) | 466,665 bytes = **0.45 MiB** |
-| Total deploy payload (binary + web) | 7,551,209 bytes = **7.20 MiB** |
-| Idle server RSS / CPU | **8.73 MiB** / **0.000 s** over 5.38 s (0%) |
-| Peak RSS after first admin setup (Argon2id) / 1 MiB upload | **27.9 MiB** |
-| Sustained stress peak / final RSS | **27.9 MiB** / **13.2 MiB** |
-| Sustained stress server CPU | **9.109 s** over 13.68 s (~66.6%) |
-| Fresh data directory | 418.4 KiB (SQLite DB + WAL) |
-| Disk growth for a 1 MiB upload | ~1.10 MiB (1 MiB blob + SQLite/WAL rows) |
+**Measured on:** Intel Core i5-8400 (6 cores/6 threads, 2.80 GHz), 7.89 GiB RAM, Windows 10 Pro 19045, local filesystem, loopback HTTP; Blood 0.0.19, Node 25.2.1, Chromium 145 under 4x CPU throttling for web measurements. Server figures are medians of three fresh runs (1000-item seeded directory, 1/16/64 MiB files).
 
-Reproduce with `node scripts/measure-footprint.mjs --json-out docs/benchmarks/footprint-current.json`. The peak around 27.9 MiB is expected from Argon2id's 19 MiB memory cost during setup/login and does not grow across the sustained stress run. Docker runtime image size is not included because Docker was not available in the measurement environment; the application payload added to any base image is 7.20 MiB.
-
-## Benchmarks
-
-All numbers below were measured on this machine with the built Blood release binary and fresh temporary data directories. Raw JSON is committed in [docs/benchmarks/](docs/benchmarks/).
-
-**Test machine:** Intel Core i5-8400 CPU @ 2.80 GHz (6 cores/6 threads), 7.89 GiB RAM, Windows 10 Pro build 19045, local filesystem, HTTP over `127.0.0.1`. Blood `0.0.19`, Node `v25.2.1`, Playwright Chromium `145.0.7632.6`.
-
-### Server throughput, latency, concurrency and resources
-
-Command (replace `<binary>` with the pre-optimization build for the baseline and `build/bdrive.exe` for the current build):
-
-```sh
-node scripts/benchmark.mjs --binary build/bdrive.exe --label current --dir-items 1000 --iterations 15 --json-out docs/benchmarks/server-current.json
-```
-
-Methodology: each run boots a fresh server, creates 1,000 folders in one directory, uploads 1/16/64 MiB deterministic random files sequentially with the legacy-compatible chunk endpoint, downloads them in 2 MiB Range windows, samples 15 sequential requests per API, fires 12 concurrent 1,000-item directory listings, and reads server CPU/RSS via `Get-Process`. **Three fresh runs** were collected per binary; values are **median [min–max]**. Throughput is MiB/s (wall clock); latency is milliseconds. `baseline` is a build of the pre-optimization source snapshot; `current` is the final optimized source in this repo.
-
-| Metric | Baseline median [min–max] | Current median [min–max] | Ratio |
-|---|---:|---:|---:|
-| Upload 1 MiB | 15.39 MiB/s [12.93–18.32] | 7.46 MiB/s [6.97–11.74] | 0.48× |
-| Upload 16 MiB | 45.12 MiB/s [44.31–52.25] | 46.73 MiB/s [41.45–50.23] | 1.04× |
-| Upload 64 MiB | 50.69 MiB/s [38.72–52.55] | 49.22 MiB/s [49.08–52.89] | 0.97× |
-| Upload 64 MiB, Cloudflare parallel (512 KiB × 128 chunks, 4 workers, per-chunk SHA-256) | n/a | 26.99 MiB/s [19.87–34.54] | — |
-| Download 1 MiB (2 MiB window) | 84.58 MiB/s [42.26–109.56] | 108.08 MiB/s [106.15–109.85] | 1.28× |
-| Download 16 MiB | 116.18 MiB/s [77.57–133.23] | 128.38 MiB/s [125.78–139.70] | 1.11× |
-| Download 64 MiB | 120.63 MiB/s [98.61–121.60] | 121.88 MiB/s [111.37–123.43] | 1.01× |
-| List folder with 1,000 items — p50 | 666.3 ms [653.7–666.9] | 6.21 ms [5.94–6.27] | ~107× |
-| List folder with 1,000 items — p95 | 704.4 ms | 6.90 ms | ~102× |
-| Search 1,000 items (`q=item-0500`) — p50 / p95 | 267.9 / 273.7 ms | 3.90 / 4.37 ms | ~69× p50 |
-| Root listing — p50 / p95 | 4.21 / 5.72 ms | 2.88 / 3.24 ms | 1.46× p50 |
-| `GET /api/me` — p50 / p95 | 2.33 / 3.96 ms | 2.11 / 2.33 ms | 1.10× p50 |
-| `GET /api/health` — p50 / p95 | 0.24 / 0.75 ms | 0.24 / 0.28 ms | parity |
-| Range 206 (64 KiB) — p50 / p95 | 2.15 / 3.77 ms | 2.14 / 2.97 ms | parity |
-| 12 concurrent 1,000-item listings | 1.51 req/s [1.47–1.51] (7.96 s) | 190.06 req/s [167.27–191.29] (0.063 s) | ~126× |
-| Peak server RSS | 27.6 MiB [27.5–27.6] | 27.8 MiB [27.8–27.9] | +0.2 MiB |
-| Server CPU consumed (seed + benchmarks) | 26.72 s [26.33–27.52] | 6.13 s [5.97–6.17] | 4.4× less |
-
-Notes: 16/64 MiB sequential upload throughput is at parity with the baseline; the new server additionally computes SHA-256 per chunk at receipt (powering resume conflict detection and integrity verification) and verifies every chunk plus the whole file at completion, which is visible as fixed overhead on the small 1 MiB upload case. The Cloudflare parallel path trades some raw localhost throughput for configurable concurrency, per-chunk checksums, retry/resume safety and proxy-limit compliance. Directory/search/concurrency gains come from the request-scoped `AccessCache` and composite SQLite indexes. Raw runs: [server-baseline-run1.json](docs/benchmarks/server-baseline-run1.json), [run2](docs/benchmarks/server-baseline-run2.json), [run3](docs/benchmarks/server-baseline-run3.json), [server-current-run1.json](docs/benchmarks/server-current-run1.json), [run2](docs/benchmarks/server-current-run2.json), [run3](docs/benchmarks/server-current-run3.json).
-
-### Web client: Core Web Vitals, large directories and interactions
-
-Command:
-
-```sh
-python scripts/benchmark_web.py --binary build/bdrive.exe --label current --dir-items 500 --json-out docs/benchmarks/web-current.json
-```
-
-Methodology: headless Chromium at 1280×800 with **4× CPU throttling** (low-end device emulation), fresh server, fresh browser context, sign-in page followed by returning-user `index.html` boot, then navigation to a 500-item folder. Core Web Vitals (LCP, CLS, TBT from long tasks) come from `PerformanceObserver`; interactions alternate row selection across 12 samples, toggle sort and switch list/grid views, measured through two animation frames. **Three fresh runs** were collected; values are **median [min–max]**.
-
-| Metric | Result (median [min–max]) |
+| Area | Measured result |
 |---|---|
-| Sign-in page LCP / CLS / TBT | 264 ms [252–264] / 0 / 26 ms [24–58] |
-| Returning-user Drive boot LCP / CLS / TBT | 388 ms [356–436] / 0 / 99 ms [99–105] |
-| Drive app ready after navigation | 609.3 ms [573.9–685.3] |
-| 500-item folder navigation p50 / p95 | 133.1 ms [124.6–152.8] / 211.1 ms [204.1–221.4] |
-| DOM rows rendered / total DOM nodes / JS heap | 22 rows / 779 nodes / 4.05 MiB [4.05–4.07] |
-| Row selection interaction p50 / p95 | 40.5 ms [32.5–44.3] / 47.2 ms [47.0–47.7] |
-| Sort toggle / grid toggle | 81.8 ms [81.8–94.1] / 109.6 ms [105.5–123.1] |
-| Grid virtual cards rendered | 28 |
-| Cached back-navigation / `/api/files` requests | 94.0 ms [93.3–109.4] / 0 |
+| Deploy payload | Native binary **6.76 MiB** (7,084,544 bytes); web assets **0.45 MiB** (31 files); total **7.20 MiB** |
+| Idle resources | **8.71 MiB** RSS, **0.000 s** CPU over 5.47 s (0%) |
+| Peak memory under load | **27.9 MiB** peak RSS after Argon2id setup/1 MiB upload and under sustained stress; stress final RSS **13.2 MiB** |
+| Server CPU under stress | **9.109 s** over 13.68 s elapsed (~66.6% of one core) |
+| Upload speed (sequential) | 1 MiB: **7.46 MiB/s**; 16 MiB: **46.73 MiB/s**; 64 MiB: **49.22 MiB/s** |
+| Upload speed (Cloudflare parallel, 512 KiB chunks, 4 workers) | 64 MiB: **26.99 MiB/s** |
+| Download speed (2 MiB Range windows) | 1 MiB: **108.08 MiB/s**; 16 MiB: **128.38 MiB/s**; 64 MiB: **121.88 MiB/s** |
+| API latency, 1000-item directory | List p50/p95/p99 **6.21 / 6.90 / 6.90 ms**; search **3.90 / 4.37 / 4.37 ms**; health **0.24 / 0.28 / 0.28 ms**; Range 206 **2.14 / 2.97 / 2.97 ms** |
+| Concurrent clients | 12 concurrent 1000-item listing requests: **190.06 req/s**, 0.063 s wall; sustained stress (12 mixed workers): **2,406 operations in 12.16 s**, 0 server 5xx, integrity and cleanup checks passed |
+| Web client (4x CPU throttle) | Sign-in LCP **264 ms**, CLS **0**, TBT **26 ms**; Drive boot LCP **388 ms**, TBT **99 ms**, app ready **609 ms**; 500-item folder navigation p50/p95 **133.1 / 211.1 ms** with **22 rows / 779 DOM nodes / 4.05 MiB JS heap**; cached back-navigation **94.0 ms** with 0 `/api/files` requests |
 
-Notes: these are lab measurements under throttling, not field data; sign-in and boot LCP/TBT are page-load values while folder navigation and clicks are SPA measurements. Raw runs: [web-current-run1.json](docs/benchmarks/web-current-run1.json), [web-current-run2.json](docs/benchmarks/web-current-run2.json), [web-current-run3.json](docs/benchmarks/web-current-run3.json).
-
-### Sustained mixed-load stress test
-
-Command (self-boots the final `build/bdrive.exe` on a fresh temporary data directory):
-
-```sh
-node tests/stress.mjs --duration 12 --workers 12 --seed-items 120 --max-rss-mib 192 --json-out docs/benchmarks/stress-current.json
-```
-
-Methodology: 12 concurrent workers (3 upload, 3 download, 3 directory-list, 3 search) run for 12 seconds against the Cloudflare transfer profile (512 KiB chunks) with seeded 120-item directory listings; uploads rotate through 16 KiB, 128 KiB, 512 KiB and 1.5 MiB files with per-chunk and whole-file SHA-256 verification; downloads verify full-file SHA-256 over 2 MiB Range windows and periodic `206` range checks. After the load, the test exercises a conflicting-chunk race, five concurrent idempotent completions, validation 4xx paths, abandoned-upload cleanup and final directory consistency. It fails on any HTTP 5xx, unexpected error, integrity mismatch, missing/duplicate file, leaked active session/blob, or RSS/CPU bound violation.
-
-Actual result (`ok: true`, exit code 0, raw: [stress-current.json](docs/benchmarks/stress-current.json)):
-
-| Metric | Result |
-|---|---|
-| Sustained load / tracked operations | 12.16 s / 2,406 operations |
-| Files uploaded / chunks uploaded | 123 / 187 |
-| Full downloads SHA-256 verified / `206` range checks | 489 / 164 |
-| Directory listings / searches | 667 / 649 |
-| HTTP 5xx / unexpected errors | 0 / 0 |
-| Final stress folder files / missing / duplicates | 124 / 0 / 0 (expected 124, including race-idempotent file) |
-| Latency p50 / p95 / p99 — upload chunk | 114.53 / 261.46 / 379.25 ms |
-| Latency p50 / p95 / p99 — download window | 42.14 / 129.25 / 285.65 ms |
-| Latency p50 / p95 / p99 — list / search | 41.78 / 133.96 / 257.39 ms and 43.14 / 134.07 / 250.00 ms |
-| Chunk conflict race / concurrent completion race | `[200, 409]` / five `201`, one file id |
-| Validation paths | completed-upload chunk `409`, unknown file `404`, negative size `400`, unauthenticated `401` |
-| Abandoned upload cleanup | active before abort `true`, abort `204`, status after `404`, active remaining `0`, blobs `124 -> 124` |
-| Peak / final server RSS (limit 192 MiB) | 27.9 MiB / 13.2 MiB |
-| Server CPU | 9.109 s over 13.68 s elapsed (~66.6% average) |
+**Theoretical limits vs. measurements:** BDrive runs a single-threaded reactor, so server CPU usage above roughly one core is not expected; measured stress CPU was ~66.6% of one core. Local loopback measurements exclude TLS termination, WAN latency and Cloudflare network overhead, so deployed throughput will depend on the proxy, disk and network. No end-to-end multi-node or clustered benchmark is claimed because BDrive is single-node.
 
 ## Project layout
 
 ```text
-package.blood            Blood manifest and pinned dependencies
-package.lock             Locked Blood package revisions
-src/
-  main.blood             Entry point: Host services + CLI dispatch
-  cli.blood              CLI help/version and command routing (setup/serve)
-  cli_setup.blood        setup: flags, env/cloudflared files, first admin with generated password
-  cli_serve.blood        serve: config loading, env overrides, HTTP server lifecycle
-  config_file.blood      Env file parser/writer, URL helpers and CLI errors
-  api.blood              Routes, JSON dispatch, binary/archive delivery, static files
-  http_util.blood        JSON errors, CSRF/origin guard, Range parser, security headers
-  auth.blood             Argon2id, sessions, cookies, principals, login throttling
-  access.blood           Effective permission computation and hierarchy rules
-  access_cache.blood     Request-scoped metadata/ACL cache (removes N+1 queries)
-  storage.blood          Blob store layout, preallocation, chunk/whole SHA-256 verification, quotas
-  files.blood            Listing, creation, moves, copies, trash, versions, search
-  shares.blood           User shares, public/restricted links, public link resolution
-  uploads.blood          Resumable upload sessions, status, idempotent init, cleanup
-  upload_chunks.blood    Indexed chunk receipt, checksum verification, atomic completion
-  settings.blood         Deployment profiles and transfer configuration persistence
-  archives.blood         Folder ZIP creation and temporary archive delivery
-  users.blood            Account administration, profile, activity feeds
-  db.blood               Schema, additive migrations, row models, shared queries
-  util.blood             Constants, validation, MIME, JSON escaping, formatting
-  api_tests.blood        Native integration/domain tests
-  transfer_tests.blood   Native upload protocol, integrity, cleanup and settings tests
-  cli_tests.blood        Native config parser and CLI flag validation tests
-web/
-  index.html             Application shell
-  app.js                 Theme/auth bootstrap, lazy Drive/share route loading
-  drive.js               Main Drive app, virtualized views, view cache, upload panel
-  settings.js            Settings view: deployment mode and transfer tuning
-  transfer.js            Resumable parallel upload engine + IndexedDB persistence
-  sha256.js              WebCrypto SHA-256 with pure-JS fallback
-  preview.js             Preview overlay and text editor (lazy-loaded)
-  share.js               Public/restricted share page (lazy-loaded on /s/)
-  admin.js               Admin console (lazy-loaded)
-  ui.js                  DOM builder, icons, modals, menus, toasts
-  api.js                 API client, Range downloads, low-level transfer requests
-  styles.css             Responsive light/dark design system + settings/virtualization styles
-  static/                Branding, icons, manifest, OG image
-deploy/                  Caddyfile, systemd unit, env example, cloudflared config example
-Dockerfile               Multi-stage production image
-docker-compose.yml       BDrive + Caddy with automatic HTTPS
-scripts/                 Build helpers, benchmark.mjs, benchmark_web.py, measure-footprint.mjs
-tests/                   API, transfer, CLI, browser, advanced browser E2E and stress tests
-docs/                    Architecture, API, security, deployment, build, resources docs and benchmarks/
+src/                 Blood backend (HTTP API, auth, storage, uploads, archives, CLI)
+web/                 Browser client (ES modules, CSS, static assets)
+deploy/              Caddyfile, systemd unit, env example, cloudflared example
+scripts/             Build, packaging, benchmark, web benchmark and footprint tools
+tests/               Native/API/transfer/CLI/browser/stress tests and requirements.txt
+docs/                Architecture, API, deployment, security, build, benchmarks, releases, ADRs
+assets/              Brand and platform asset pack
+.github/             CI/release workflows and issue/PR templates
+Dockerfile           Multi-stage production image
+docker-compose.yml   BDrive + Caddy with automatic HTTPS
+package.blood        Blood manifest; package.lock pins dependencies
 ```
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md) — components, data model, transfer and ACL design.
-- [REST API](docs/API.md) — endpoints, payloads and error model.
-- [Security](docs/SECURITY.md) — controls, threat model and caveats.
-- [Deployment](docs/DEPLOYMENT.md) — Docker Compose, systemd, reverse proxy, backups, upgrades.
-- [Building from source](docs/BUILD.md) — toolchains, Windows notes and verification.
-- [Footprint and resources](docs/RESOURCES.md) — binary/web size, memory, CPU and disk usage measurements.
-- [Releases](docs/RELEASES.md) - release artifacts, highlights and packaging instructions.
+- [Architecture](docs/ARCHITECTURE.md) and [Architecture Decision Records](docs/adr/README.md)
+- [REST API](docs/API.md)
+- [Deployment, backups and Cloudflare Tunnel](docs/DEPLOYMENT.md)
+- [Security policy](SECURITY.md) and [security controls/threat model](docs/SECURITY.md)
+- [Building from source](docs/BUILD.md), [benchmarks](docs/BENCHMARKS.md), [releases](docs/RELEASES.md)
+- [Contributing](CONTRIBUTING.md), [third-party notices](THIRD_PARTY_NOTICES.md) and [brand assets](assets/README.md)
 
-## Design boundaries
+## License
 
-BDrive targets dependable personal and small-team file storage. It is intentionally not a real-time office suite or a distributed multi-node filesystem. Notable limits are documented in the architecture and security guides: single-node SQLite writes, 1 MiB default request bodies (configurable 64 KiB–16 MiB; JSON limited to 1,000,000 bytes), configurable upload chunks from 64 KiB up to `min(request body cap, 4 MiB)` (768 KiB standard / 512 KiB Cloudflare defaults), 2 GiB default per-file limit, 1 MB browser text editing, 4 MiB per Range response, no server-side media transcoding, and no offline PWA sync. Preview support depends on the browser's native codecs. Large direct-to-disk downloads rely on the File System Access API where available and otherwise fall back to buffered Blob assembly. Branding assets are provided in `assets/` and are subject to the usage note in `assets/README.md`.
+No project-level `LICENSE` file has been added yet. Until the copyright holder adds one, no license is granted for reuse or redistribution of BDrive's original source code or brand assets. Blood and third-party dependencies retain their own licenses as listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

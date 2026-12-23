@@ -1,5 +1,9 @@
 # BDrive Security Guide
 
+This guide documents BDrive's technical controls, threat model and operational hardening. The
+security policy and vulnerability reporting instructions are in the repository root
+[SECURITY.md](../SECURITY.md).
+
 ## Important upstream caveat
 
 Blood 0.0.19 is a pre-alpha language. Its release notes state that `std.crypto`, BLAKE3, and TLS packages are early, unaudited and **not for production**, and recommend terminating TLS in front of Blood. BDrive follows that guidance:

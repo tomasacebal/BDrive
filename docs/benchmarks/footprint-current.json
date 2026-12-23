@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-23T17:45:50.749Z",
+  "timestamp": "2026-12-23T18:26:24.686Z",
   "binary": ".\\build\\bdrive.exe",
   "machine": {
     "platform": "win32",
@@ -38,9 +38,9 @@
   },
   "ok": true,
   "idle": {
-    "measured_seconds": 5.38,
-    "rss_mib": 8.73,
-    "peak_rss_mib": 8.82,
+    "measured_seconds": 5.47,
+    "rss_mib": 8.71,
+    "peak_rss_mib": 8.73,
     "cpu_seconds_consumed": 0,
     "cpu_utilization_percent": 0
   },
@@ -60,7 +60,7 @@
       "blob_bytes": 1048576,
       "database_kib": 4,
       "wal_kib": 519.1,
-      "peak_rss_after_upload_mib": 27.9
+      "peak_rss_after_upload_mib": 27.88
     }
   }
 }

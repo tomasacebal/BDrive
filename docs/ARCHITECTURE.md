@@ -25,7 +25,15 @@ Blood HTTP/1.1 server (pkg/http, http.App)
    └── Files   $BDRIVE_DATA_DIR/blobs/<id> and tmp/archives/<id>.zip
 ```
 
-Blood's `std.sys.Fs` handles blob I/O and `std.time`/`std.sys.Clock` supply timestamps. `std.sys.Random` supplies session, share-link, upload, archive and blob identifiers. `std.crypto` provides Argon2id, SHA-256 and constant-time equality. `pkg/zip` writes folder archives. `pkg/http` provides request parsing, routing and the connection reactor.
+Blood's `std.sys.Fs` handles blob I/O and `std.time`/`std.sys.Clock` supply timestamps. `std.sys.Random` supplies session, share-link, upload, archive and blob identifiers. `std.crypto` provides Argon2id, SHA-256 and constant-time equality. `pkg/zip` writes folder archives. `pkg/http` provides request parsing, routing and the connection reactor. The native CLI (`src/cli.blood`, `src/cli_setup.blood`, `src/cli_serve.blood`, `src/config_file.blood`) is compiled into the same executable and handles setup, env-file loading and server startup.
+
+Architectural decisions are recorded in [`docs/adr/`](adr/README.md).
+
+## CLI and configuration
+
+`bdrive setup` parses flags, validates paths/URL/tunnel settings, builds an environment overlay, initializes storage and SQLite, creates the first administrator with an Argon2id-hashed generated password, writes env (and optional Cloudflared) files atomically and persists the deployment profile. It refuses already-initialized data directories and existing files without `--force`.
+
+`bdrive serve` (the default command) loads config values from `--config`, `BDRIVE_ENV_FILE` or `./bdrive.env` when present. Config-file values are applied only when the real process environment does not define the variable; CLI flags override both. The overlay wraps `std.sys.Env` for the serving process, so all domain modules continue reading configuration through the existing environment accessors. Effective settings are exposed through `GET /api/settings` (`public_url`, `tunnel_mode`, transfer profile and limits).
 
 ## Request lifecycle
 
