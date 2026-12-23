@@ -1,0 +1,56 @@
+name: Feature request
+description: Propose a new capability or a meaningful improvement to BDrive
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the problem or deployment need first. For large architectural changes, see the ADR process in [docs/adr/README.md](https://github.com/tomasacebal/BDrive/blob/main/docs/adr/README.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow is difficult or missing today? Who benefits?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, API/CLI/UI surface and any configuration changes you expect.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing workarounds, simpler options or why they are insufficient.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Backend / storage
+        - Upload / download transfers
+        - Web client / UX
+        - CLI / configuration
+        - Deployment / packaging
+        - Security / permissions
+        - Documentation / testing
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility and risks
+      description: Does this affect existing data, API compatibility, dependencies, security boundaries or resource usage?
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and discussions for prior proposals.
+          required: true
+        - label: The request is within BDrive's single-node, self-hosted scope.
+          required: true

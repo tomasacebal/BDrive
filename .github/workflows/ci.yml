@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, quality gates and E2E tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install toolchain and Blood 0.0.19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld zip
+          curl -fsSL -o /tmp/blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  /tmp/blood.tar.gz" | sha256sum -c -
+          sudo mkdir -p /opt/blood
+          sudo tar -xzf /tmp/blood.tar.gz -C /opt/blood
+          test -x /opt/blood/blood
+          test -s /opt/blood/std-store/sysroot.k2
+          echo "/opt/blood" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
+
+      - name: Blood quality gates
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood lint src
+          blood test
+          blood build bdrive.main --release -o build/bdrive
+
+      - name: API and transfer E2E suites
+        run: |
+          set -euo pipefail
+          start_server() {
+            local port="$1" data_dir="$2"
+            rm -rf "$data_dir"
+            BDRIVE_HOST=127.0.0.1 BDRIVE_PORT="$port" BDRIVE_DATA_DIR="$data_dir" BDRIVE_WEB_DIR="$PWD/web" \
+              ./build/bdrive >"/tmp/bdrive-$port.out" 2>"/tmp/bdrive-$port.err" &
+            echo $! > "/tmp/bdrive-$port.pid"
+            for _ in $(seq 1 60); do
+              if curl -fsS "http://127.0.0.1:$port/api/health" >/dev/null 2>&1; then return 0; fi
+              sleep 0.25
+            done
+            cat "/tmp/bdrive-$port.err" >&2
+            return 1
+          }
+          start_server 18090 "$RUNNER_TEMP/bdrive-api-data"
+          node tests/api_e2e.mjs http://127.0.0.1:18090
+          kill "$(cat /tmp/bdrive-18090.pid)"
+          start_server 18091 "$RUNNER_TEMP/bdrive-transfer-data"
+          node tests/transfer_e2e.mjs http://127.0.0.1:18091
+          kill "$(cat /tmp/bdrive-18091.pid)"
+
+      - name: CLI and sustained stress tests
+        run: |
+          node tests/cli_e2e.mjs --binary build/bdrive
+          node tests/stress.mjs --duration 8 --workers 12 --seed-items 60 --max-rss-mib 192
+
+      - name: Install Playwright (test-only)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r tests/requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Browser E2E suites
+        run: |
+          python tests/e2e_browser.py
+          python tests/e2e_advanced.py
+
+  docker-image:
+    name: Docker build and health smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build image
+        run: docker build -t bdrive:ci .
+
+      - name: Start container and verify health
+        run: |
+          docker run -d --name bdrive-ci -p 127.0.0.1:8080:8080 bdrive:ci
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8080/api/health; then break; fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:8080/api/health
+          docker rm -f bdrive-ci

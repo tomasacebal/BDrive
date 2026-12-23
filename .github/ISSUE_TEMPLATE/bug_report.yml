@@ -1,0 +1,77 @@
+name: Bug report
+description: Report reproducible incorrect behavior or a regression in BDrive
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security vulnerabilities, do **not** open a public issue. Follow [SECURITY.md](https://github.com/tomasacebal/BDrive/blob/main/SECURITY.md).
+        Remove passwords, session cookies, share tokens and personal data from logs before posting.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps, commands or requests that reproduce the issue.
+      placeholder: |
+        1. Start BDrive with ...
+        2. Upload / open / call ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - HTTP API / backend
+        - Web client
+        - Upload / download transfer protocol
+        - CLI / configuration
+        - Authentication / sharing / permissions
+        - Deployment (Docker, systemd, Caddy, Cloudflare Tunnel)
+        - Documentation or tests
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: BDrive version or commit
+      placeholder: "v0.1.0 or git commit hash"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and architecture, Blood version, browser, deployment mode (standard or Cloudflare Tunnel), and any relevant non-default environment variables.
+      placeholder: |
+        OS: Windows 11 / Ubuntu 24.04
+        Blood: 0.0.19
+        Browser: Chromium 145
+        Mode: standard
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or additional context
+      description: Relevant server/client errors and stack traces with secrets removed.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed secrets, tokens and personal data from the report.
+          required: true

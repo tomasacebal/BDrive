@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux:
+    name: Build and publish Linux x86-64 release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install toolchain and Blood 0.0.19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld zip
+          curl -fsSL -o /tmp/blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  /tmp/blood.tar.gz" | sha256sum -c -
+          sudo mkdir -p /opt/blood
+          sudo tar -xzf /tmp/blood.tar.gz -C /opt/blood
+          test -x /opt/blood/blood
+          test -s /opt/blood/std-store/sysroot.k2
+          echo "/opt/blood" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
+
+      - name: Verify and build release binary
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint src
+          blood test
+          blood build bdrive.main --release -o build/bdrive
+          node tests/cli_e2e.mjs --binary build/bdrive
+          node tests/stress.mjs --duration 6 --workers 12 --seed-items 60 --max-rss-mib 192
+
+      - name: Package Linux and web artifacts
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          STAGE="$RUNNER_TEMP/bdrive-$VERSION-linux-x86_64"
+          mkdir -p "$STAGE" dist
+          cp build/bdrive "$STAGE/"
+          cp -r web deploy docs third_party "$STAGE/"
+          cp README.md THIRD_PARTY_NOTICES.md CONTRIBUTING.md SECURITY.md package.blood package.lock Dockerfile docker-compose.yml "$STAGE/"
+          (cd "$RUNNER_TEMP" && zip -qr "$GITHUB_WORKSPACE/dist/bdrive-$VERSION-linux-x86_64.zip" "bdrive-$VERSION-linux-x86_64")
+          zip -qr "dist/bdrive-$VERSION-web.zip" web
+          (cd dist && sha256sum "bdrive-$VERSION-linux-x86_64.zip" "bdrive-$VERSION-web.zip" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          VERSION="${TAG#v}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "BDrive $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" \
+            "dist/bdrive-$VERSION-linux-x86_64.zip" \
+            "dist/bdrive-$VERSION-web.zip" \
+            "dist/SHA256SUMS.txt" \
+            --clobber
