@@ -1,0 +1,2 @@
+# Test-only browser automation dependency (not required at runtime).
+playwright==1.58.0

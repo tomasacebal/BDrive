@@ -12,8 +12,16 @@ node_modules/
 test-results/
 *.log
 .env
+bdrive.env
+cloudflared-config.yml
 tests/screenshots/
 tests/__pycache__/
 __pycache__/
+.venv/
+*.egg-info/
+.coverage
+htmlcov/
+.DS_Store
+Thumbs.db
 .blood-stdstore/
 

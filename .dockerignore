@@ -1,6 +1,7 @@
 .git
 .gitignore
 .gitattributes
+.github
 .blood
 .blood-stdstore
 build
@@ -9,7 +10,12 @@ data
 assets
 docs
 tests
+scripts
 *.exe
 *.pdb
 *.log
 .env
+bdrive.env
+cloudflared-config.yml
+.venv
+__pycache__

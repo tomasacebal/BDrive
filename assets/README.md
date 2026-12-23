@@ -1,36 +1,41 @@
-# BDrive — Asset pack
+# BDrive Brand and Platform Assets
 
-Identidad basada en el logotipo de referencia. Los SVG se reconstruyeron como trazados geométricos y curvas editables, sin imágenes incrustadas ni dependencias tipográficas. Los PNG se exportaron desde esos vectores. La vectorización es una recreación manual, no una digitalización exacta de cada píxel.
+This directory contains the BDrive identity pack: horizontal logos, symbol/wordmark variants, app and maskable icons, web/PWA assets, desktop icons, mobile launcher resources and brand tokens. The SVGs are editable geometric vector reconstructions without embedded raster images or font dependencies; PNG exports are generated from those vectors.
 
-## Carpetas
-- **brand/**: logo horizontal, símbolo, wordmark, variantes claras, oscuras, monocromáticas y currentColor; PNG transparentes, paleta CSS y JSON.
-- **web/public/**: favicon SVG, favicon ICO multirresolución, PNG de 16 a 512 px, Apple Touch Icon, PWA icons, máscara segura, web manifest y OG 1200 × 630.
-- **web/integration/**: fragmento HTML y ejemplo de metadata para Next.js App Router.
-- **mobile/ios/**: AppIcon 1024 × 1024 opaco y catálogo de assets universal para Xcode moderno.
-- **mobile/android/**: iconos por densidad y recursos adaptativos API 26+.
-- **app/**: iconos cuadrados claros, oscuros, transparentes y maskable en SVG y PNG.
-- **desktop/**: PNG e ICO multirresolución.
+## Contents
 
-## Integración web y Next.js
-1. Copiar el contenido de web/public/ a public/ de tu proyecto. Archivos y carpetas deben conservar sus nombres.
-2. En HTML convencional, usar web/integration/head.html; en Next.js App Router, copiar las exportaciones de web/integration/nextjs-metadata.ts a app/layout.tsx, conservando tu configuración existente. Eliminar o sustituir favicons/manifest de convención de archivos que entren en conflicto.
-3. Para el logo de navegación, copiar brand/svg/bdrive-logo.svg a public/brand/ y usar <img src="/brand/bdrive-logo.svg" alt="BDrive" />. Para fondos oscuros usar la variante -dark o -white.
-4. Personalizar start_url, scope e id del manifest si la app no se despliega en la raíz. El manifest no agrega por sí solo soporte offline. Configurar HTTPS y los requisitos de instalación de la PWA.
-5. Sustituir https://example.com por el dominio real en OG metadata.
+- `brand/`: horizontal logo, symbol, wordmark, light/dark/monochrome/currentColor variants, transparent PNGs, CSS palette and token JSON.
+- `web/public/`: favicon SVG/ICO, PNG favicons, Apple Touch icon, PWA icons, maskable icons, manifest and Open Graph image.
+- `web/integration/`: HTML head fragment and Next.js App Router metadata example.
+- `mobile/ios/`: opaque 1024x1024 AppIcon and Xcode asset catalog.
+- `mobile/android/`: density-specific launcher icons and adaptive icon resources for API 26+.
+- `app/`: square light, dark, transparent and maskable app icons in SVG and PNG.
+- `desktop/`: PNG and multi-resolution ICO icons.
+
+## Web and Next.js integration
+
+1. Copy `web/public/` into the project's `public/` directory, preserving names.
+2. Use `web/integration/head.html` for plain HTML, or copy the exports from `web/integration/nextjs-metadata.ts` into `app/layout.tsx` for Next.js App Router projects. Remove conflicting default favicon/manifest files.
+3. Copy `brand/svg/bdrive-logo.svg` to `public/brand/` and use `<img src="/brand/bdrive-logo.svg" alt="BDrive" />`. Use the dark/white variant on dark backgrounds.
+4. Update `start_url`, `scope` and the manifest `id` if the app is not served from the domain root. A web manifest alone does not add offline support. Serve over HTTPS and verify PWA install requirements.
+5. Replace `https://example.com` in the Open Graph metadata with the real deployment URL.
 
 ## Mobile
-- iOS: importar AppIcon.appiconset al catálogo de assets y elegir AppIcon como icono de aplicación. El PNG principal no tiene canal alfa. En Xcode antiguo puede necesitarse un catálogo con tamaños individuales.
-- Android: copiar mobile/android/res/ a app/src/main/res/; usar android:icon="@mipmap/ic_launcher" en AndroidManifest.xml. Los recursos adaptativos son separados del fallback por densidad.
 
-## Paleta
-| Color | Hex |
+- iOS: import `AppIcon.appiconset` into the Xcode asset catalog and select `AppIcon`. The main icon has no alpha channel.
+- Android: copy `mobile/android/res/` into `app/src/main/res/` and reference `@mipmap/ic_launcher` in `AndroidManifest.xml`.
+
+## Palette
+
+| Role | Hex |
 |---|---|
-| Rojo principal | #DE1436 |
-| Escarlata | #E2143C |
-| Carmesí | #BE0C2F |
-| Borgoña | #900B28 |
-| Fondo claro | #FFFFFF |
-| Fondo oscuro | #17171B |
+| Primary red | `#DE1436` |
+| Scarlet | `#E2143C` |
+| Crimson | `#BE0C2F` |
+| Burgundy | `#900B28` |
+| Light background | `#FFFFFF` |
+| Dark background | `#17171B` |
 
-## Uso
-Usar el símbolo solo para favicons, avatars y superficies cuadradas, y el logotipo horizontal en cabeceras. No estirar ni alterar su proporción. Para tamaños pequeños se recomienda el símbolo a color. Para máscaras de PWA usar los iconos maskable, con margen de seguridad. Si la marca se publicará comercialmente, verificar la autorización correspondiente por su parecido con el símbolo de Drive.
+## Usage and licensing
+
+Use the symbol alone for favicons, avatars and square surfaces; use the horizontal logo in headers. Do not stretch or distort proportions. Use the colored symbol at small sizes and maskable icons with safe-zone margins for PWA masks. Before any commercial use of the mark, verify that the required authorization exists; see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

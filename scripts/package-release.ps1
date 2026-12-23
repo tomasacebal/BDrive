@@ -28,10 +28,10 @@ try {
     New-Item -ItemType Directory -Force (Join-Path $webStage 'web') | Out-Null
 
     Copy-Item $Binary (Join-Path $appStage 'bdrive.exe')
-    foreach ($dir in @('web', 'deploy', 'docs')) {
+    foreach ($dir in @('web', 'deploy', 'docs', 'third_party')) {
         Copy-Item (Join-Path $repo $dir) (Join-Path $appStage $dir) -Recurse
     }
-    foreach ($file in @('README.md', 'Dockerfile', 'docker-compose.yml', 'package.blood', 'package.lock')) {
+    foreach ($file in @('README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'THIRD_PARTY_NOTICES.md', 'Dockerfile', 'docker-compose.yml', 'package.blood', 'package.lock')) {
         Copy-Item (Join-Path $repo $file) (Join-Path $appStage $file)
     }
     Copy-Item (Join-Path $repo 'web\*') (Join-Path $webStage 'web') -Recurse

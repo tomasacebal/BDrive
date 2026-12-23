@@ -1,6 +1,6 @@
 [Unit]
 Description=BDrive self-hosted cloud storage
-Documentation=https://github.com/example/bdrive
+Documentation=https://github.com/tomasacebal/BDrive/blob/main/docs/DEPLOYMENT.md
 After=network-online.target
 Wants=network-online.target
 
